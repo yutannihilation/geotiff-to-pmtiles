@@ -3,6 +3,10 @@
 <!-- next-header -->
 ## [Unreleased] (ReleaseDate)
 
+### New features
+
+- Add `--resampling average`, which averages all source pixels covered by each output pixel. Use it to avoid aliasing at zoom levels where the source is downsampled. The default stays `bilinear`.
+
 ## [v0.0.14] (2026-03-31)
 
 ### New features

@@ -74,4 +74,6 @@ pub enum PngCompression {
 pub enum Resampling {
     Nearest,
     Bilinear,
+    // Area-weighted mean of all source pixels covered by each output pixel (anti-aliased downsampling).
+    Average,
 }

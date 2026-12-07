@@ -44,6 +44,15 @@ CRS is read from `GeoKeyDirectoryTag`; when missing, `--src-crs` is required.
 - If all neighbors are invalid, pixel becomes transparent.
 - With multiple sources, current policy is: first source in input order that yields a valid bilinear sample wins.
 
+## Average
+
+- Each output pixel's footprint in source space is the parallelogram spanned by the source-space steps to the next column and the next row. It is approximated by its axis-aligned bounding box.
+- Every source pixel overlapping the box contributes with weight equal to its overlap area (pixel `k` covers `[k - 0.5, k + 0.5]`).
+- Out-of-bounds and nodata pixels are ignored; weights are renormalized. If none is valid, the source yields no sample.
+- Colors are averaged with premultiplied alpha, so transparent pixels do not darken the result.
+- When upsampling, the box is smaller than a source pixel, so the result is close to nearest.
+- With multiple sources, the footprint is filled from the sources in input order: each source contributes the fraction of the footprint it covers (valid pixels only), limited to what earlier sources left uncovered. Adjacent sources are therefore blended across their seam, and where sources overlap the earlier one keeps priority. The fill only knows how much of the footprint each source covers, not where, so on the boundary of an earlier source that a later one overlaps, the boundary pixels mix in the later source's average over its whole coverage.
+
 ## Nodata
 
 `--nodata` supports:

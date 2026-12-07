@@ -228,4 +228,44 @@ impl SourceSampler {
             .get(&key)
             .and_then(|chunk| pixel_from_chunk(chunk, lx, ly)))
     }
+
+    /// Call `f(xi, pixel)` for every in-bounds pixel of row `yi` with `x_start <= xi <= x_end`.
+    ///
+    /// Looks up each chunk once per row segment instead of once per pixel.
+    /// Out-of-bounds pixels and pixels of chunks missing from `chunk_map` are skipped.
+    pub(super) fn for_each_pixel_in_row(
+        &self,
+        source_idx: usize,
+        yi: isize,
+        x_start: isize,
+        x_end: isize,
+        chunk_map: &HashMap<ChunkKey, ChunkData>,
+        mut f: impl FnMut(isize, [u8; 4]),
+    ) {
+        let r = &self.reader;
+        if yi < 0 || yi >= r.height as isize {
+            return;
+        }
+        let mut xi = x_start.max(0);
+        let x_end = x_end.min(r.width as isize - 1);
+        while xi <= x_end {
+            let Some((chunk_idx, lx, ly)) = r.chunk_and_local(xi, yi) else {
+                return;
+            };
+            // Last x (inclusive) of this row segment that lies in the same chunk.
+            let seg_end = (xi - lx as isize + r.chunk_w as isize - 1).min(x_end);
+            let key = ChunkKey {
+                source_idx,
+                chunk_idx,
+            };
+            if let Some(chunk) = chunk_map.get(&key) {
+                for (offset, x) in (xi..=seg_end).enumerate() {
+                    if let Some(px) = pixel_from_chunk(chunk, lx + offset, ly) {
+                        f(x, px);
+                    }
+                }
+            }
+            xi = seg_end + 1;
+        }
+    }
 }
