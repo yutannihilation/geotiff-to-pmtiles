@@ -30,7 +30,7 @@ Options:
       --nodata <NODATA>          NoData value, e.g. "0" or "255,255,255"
       --min-zoom <MIN_ZOOM>      Minimum zoom level. If omitted, it is auto-determined
       --max-zoom <MAX_ZOOM>      Maximum zoom level. If omitted, defaults to min_zoom + 3
-      --resampling <RESAMPLING>  Resampling method [default: bilinear] [possible values: nearest, bilinear]
+      --resampling <RESAMPLING>  Resampling method [default: bilinear] [possible values: nearest, bilinear, average]
       --tile-format <TILE_FORMAT>  Tile image format [default: avif] [possible values: avif, png, webp-lossless, webp-lossy]
       --cache-mb <CACHE_MB>      Global chunk cache size in MiB for TIFF partial reads [default: 128]
       --quality <AVIF_QUALITY>   AVIF quality in the range 1..=100 (higher is better quality, larger files) [default: 55]
@@ -79,6 +79,7 @@ All tiles are 512×512 pixels. When using the tiles in a map viewer, set `tileSi
 - Resampling methods:
   - `nearest`: chooses nearest valid sample.
   - `bilinear`: weighted interpolation that ignores invalid/nodata neighbors.
+  - `average`: area-weighted mean of all source pixels covered by each output pixel, ignoring invalid/nodata pixels. Reduces aliasing (moiré, broken thin lines) at zoom levels where the source is downsampled.
 
 ## Unsupported TIFF Features
 

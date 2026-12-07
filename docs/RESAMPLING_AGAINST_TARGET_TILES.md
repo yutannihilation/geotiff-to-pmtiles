@@ -32,7 +32,7 @@ Instead, it iterates each **target tile pixel**, maps that pixel back to source 
  source raster pixel coordinate (x, y)
           |
           v
- nearest or bilinear sampling (+ nodata handling)
+ nearest, bilinear or average sampling (+ nodata handling)
 ```
 
 This is the core "inverse mapping" approach.
@@ -144,7 +144,7 @@ This means each output pixel `(i, j)` gets a source-space floating coordinate `(
 
 ![](./interpolation.svg)
 
-## Step 3: Sample nearest or bilinear, including nodata
+## Step 3: Sample nearest, bilinear or average, including nodata
 
 The sampling decision lives in `src/convert/render.rs`.
 
@@ -152,7 +152,7 @@ The sampling decision lives in `src/convert/render.rs`.
 
 Function chain:
 
-- `sample_nearest_multi()`
+- `first_valid()` (multi-source policy)
 - `sample_nearest_with_dist()`
 
 Behavior:
@@ -172,7 +172,7 @@ If nothing is valid, output is transparent `[0, 0, 0, 0]`.
 
 Function chain:
 
-- `sample_bilinear_multi()`
+- `first_valid()` (multi-source policy)
 - `sample_bilinear_opt()`
 
 Behavior:
@@ -190,7 +190,24 @@ Across multiple sources, bilinear policy is different from nearest:
 
 - first source in input order that yields a valid bilinear sample wins.
 
-### 3.3 Nodata behavior
+### 3.3 Average
+
+Function chain:
+
+- `sample_average_multi()` (multi-source fill)
+- `accumulate_average()`
+
+Nearest and bilinear read at most 4 source pixels no matter how much the source is shrunk, so at zoom levels below native resolution most source pixels are skipped and fine detail aliases. Average reads all of them.
+
+1. Besides the column step `(dx, dy)`, each row cursor tracks the source-space step to the next output row. Because tile corners are interpolated bilinearly, that row step is `lerp(LL - UL, LR - UR, u) / (TILE_SIZE - 1)`: it changes linearly along the row and is updated by addition like `x` and `y`.
+2. The two steps span the output pixel's footprint. Its axis-aligned bounding box has half-extents `(|dx| + |row_dx|) / 2` and `(|dy| + |row_dy|) / 2` around `(x, y)`.
+3. Each source pixel overlapping the box is weighted by its overlap area. Out-of-bounds and nodata pixels are skipped and weights renormalized.
+4. RGB is averaged with premultiplied alpha; alpha is the weighted mean alpha.
+5. Across multiple sources, the footprint is filled in input order: each source adds its sums scaled so that it contributes the fraction of the footprint it covers, up to what earlier sources left uncovered. A pixel straddling the seam between two adjacent sources therefore averages both sides, while overlapping sources keep input-order priority (approximately, on the boundary of the earlier source).
+
+Rows of the box are read chunk segment by chunk segment (`for_each_pixel_in_row()`), and `compute_chunk_requirements()` widens its margin by the footprint size so all covered chunks are loaded.
+
+### 3.4 Nodata behavior
 
 `--nodata` parsing is in `src/resample/nodata.rs`:
 
@@ -216,7 +233,7 @@ If you want to build a simplified clone, keep just this:
 4. For each target tile, compute Mercator corners.
 5. Reproject tile corners back to source raster space.
 6. For each output pixel, interpolate source `(x, y)` on scanlines.
-7. Sample nearest or bilinear with nodata-aware skipping.
+7. Sample nearest, bilinear or average with nodata-aware skipping.
 8. Write RGBA tile (PNG is fine for a toy).
 
 Pseudo-code sketch:
