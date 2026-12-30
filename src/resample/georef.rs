@@ -1,4 +1,4 @@
-use proj::Proj;
+use proj_lite::Proj;
 use tiff::decoder::Decoder;
 use tiff::tags::Tag;
 
@@ -46,10 +46,10 @@ fn source_corners_merc_from_dims(
     ];
     let corners_src = corners_px.map(|p| georef.forward.apply(p));
     // Reproject source CRS -> Web Mercator so tile covering math is done in one common space.
-    let to_merc = Proj::new_known_crs(&georef.source_crs, "EPSG:3857", None)?;
+    let to_merc = Proj::new_known_crs(&georef.source_crs, "EPSG:3857")?;
     let mut out = [Pt { x: 0.0, y: 0.0 }; 4];
     for (i, p) in corners_src.iter().enumerate() {
-        let (x, y) = to_merc.convert((p.x, p.y))?;
+        let (x, y) = to_merc.transform2((p.x, p.y))?;
         out[i] = Pt { x, y };
     }
     Ok(out)
@@ -61,11 +61,11 @@ pub(crate) fn tile_corners_in_georef_raster(
 ) -> Result<[Pt; 4], Box<dyn std::error::Error>> {
     // Reproject tile corners from WebMercator to source CRS, then map CRS -> raster
     // with the inverse georeferencing transform. Rendering interpolates inside these corners.
-    let from_merc = Proj::new_known_crs("EPSG:3857", &georef.source_crs, None)?;
+    let from_merc = Proj::new_known_crs("EPSG:3857", &georef.source_crs)?;
     let inverse = georef.forward.invert()?;
     let mut out = [Pt { x: 0.0, y: 0.0 }; 4];
     for (i, p) in tile_corners_merc.iter().enumerate() {
-        let (sx, sy) = from_merc.convert((p.x, p.y))?;
+        let (sx, sy) = from_merc.transform2((p.x, p.y))?;
         out[i] = inverse.apply(Pt { x: sx, y: sy });
     }
     Ok(out)
