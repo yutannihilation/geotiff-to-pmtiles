@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 
 use pmtiles::{Compression, PmTilesWriter, TileCoord, TileId, TileType};
-use proj_lite::Proj;
+use proj::Proj;
 use rayon::prelude::*;
 use tiff::decoder::Decoder;
 
@@ -360,13 +360,13 @@ pub fn convert(
         return Err(format!("max_zoom ({max_zoom}) must be >= min_zoom ({min_zoom})").into());
     }
 
-    let to_wgs84 = Proj::new_known_crs("EPSG:3857", "EPSG:4326")?;
+    let to_wgs84 = Proj::new_known_crs("EPSG:3857", "EPSG:4326", None)?;
     let mut min_lon = f64::INFINITY;
     let mut min_lat = f64::INFINITY;
     let mut max_lon = f64::NEG_INFINITY;
     let mut max_lat = f64::NEG_INFINITY;
     for p in &corners_merc {
-        let (lon, lat) = to_wgs84.transform2((p.x, p.y))?;
+        let (lon, lat) = to_wgs84.convert((p.x, p.y))?;
         min_lon = min_lon.min(lon);
         min_lat = min_lat.min(lat);
         max_lon = max_lon.max(lon);

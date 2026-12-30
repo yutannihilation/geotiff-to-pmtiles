@@ -430,12 +430,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "geo-traits"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e7c353d12a704ccfab1ba8bfb1a7fe6cb18b665bf89d37f4f7890edcd260206"
-
-[[package]]
 name = "geotiff-to-pmtiles"
 version = "0.0.14"
 dependencies = [
@@ -444,7 +438,7 @@ dependencies = [
  "image-webp",
  "pmtiles",
  "png",
- "proj-lite",
+ "proj",
  "ravif",
  "rayon",
  "rgb",
@@ -573,9 +567,9 @@ dependencies = [
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.35.0"
+version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "133c182a6a2c87864fe97778797e46c7e999672690dc9fa3ee8e241aa4a9c13f"
+checksum = "7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa"
 dependencies = [
  "cc",
  "pkg-config",
@@ -814,24 +808,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "proj-lite"
-version = "0.1.0"
-source = "git+https://github.com/yutannihilation/proj-rs-lite.git?rev=15455f3813da307683e8619f88f09e9e5943fd1c#15455f3813da307683e8619f88f09e9e5943fd1c"
+name = "proj"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce9aa17afdf312bc377b9e04898f0bba88698e77f225f243dfdef9f0e3b4e4d8"
 dependencies = [
- "geo-traits",
- "proj-lite-sys",
+ "libc",
+ "num-traits",
+ "proj-sys",
  "thiserror",
 ]
 
 [[package]]
-name = "proj-lite-sys"
-version = "0.1.0"
-source = "git+https://github.com/yutannihilation/proj-rs-lite.git?rev=15455f3813da307683e8619f88f09e9e5943fd1c#15455f3813da307683e8619f88f09e9e5943fd1c"
+name = "proj-sys"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd52812892260c5a5ba7ce726b1b672f62ff3bef3a27c99141359807c8c5ad70"
 dependencies = [
  "cmake",
  "flate2",
  "libsqlite3-sys",
  "link-cplusplus",
+ "pkg-config",
  "tar",
 ]
 
