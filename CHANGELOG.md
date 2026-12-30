@@ -3,6 +3,14 @@
 <!-- next-header -->
 ## [Unreleased] (ReleaseDate)
 
+### Breaking changes
+
+- The default resampling method is now `average` instead of `bilinear`. Tiles at zoom levels where the source is downsampled change; tiles where it is upsampled do not, except on the seam between adjacent inputs. Pass `--resampling bilinear` to get the previous output.
+
+### New features
+
+- Add `--resampling average`, which averages all source pixels covered by each output pixel. It avoids aliasing at zoom levels where the source is downsampled and equals `bilinear` where the source is upsampled.
+
 ### Bug fixes
 
 - Reprojection accuracy: the tile → source pixel mapping is now an adaptively refined bilinear grid instead of a 4-corner interpolation. Corner-only mapping was off by about 1 output pixel at z8, 4 px at z6 and 15–25 px at z4; the error is now kept at about 0.125 output pixels. Tiles at fine zoom levels are unchanged.

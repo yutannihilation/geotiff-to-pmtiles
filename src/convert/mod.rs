@@ -21,7 +21,7 @@ use crate::resample::{
 };
 
 use self::cache::{ChunkData, ChunkKey};
-use self::render::render_tile_chunked;
+use self::render::{render_tile_chunked, source_margin};
 use self::source::{ChunkLayout, ChunkedTiffSampler, SourceSampler, normalize_decoding_result};
 
 /// Default batch size for tile processing. Controls memory: each batch pre-loads
@@ -107,6 +107,7 @@ fn compute_chunk_requirements(
     source_specs: &[SourceSpec],
     source_bounds: &[(f64, f64, f64, f64)],
     inverse_projs: &[Proj],
+    resampling: Resampling,
 ) -> (HashSet<ChunkKey>, Vec<(usize, TileMapping)>) {
     let (z, x, y) = tile;
     let bounds = tile_bounds_webmerc(z, x, y);
@@ -145,11 +146,12 @@ fn compute_chunk_requirements(
         // Raster-space bounding box over all control points of the mapping.
         let (mut min_rx, mut min_ry, mut max_rx, mut max_ry) = mapping.bbox();
 
-        // Add 1 pixel margin for bilinear sampling
-        min_rx = (min_rx - 1.0).max(0.0);
-        min_ry = (min_ry - 1.0).max(0.0);
-        max_rx = (max_rx + 1.0).min(spec.width as f64);
-        max_ry = (max_ry + 1.0).min(spec.height as f64);
+        // Margin for the pixels the resampling kernel reads around each sample point.
+        let (margin_x, margin_y) = source_margin(resampling, &mapping);
+        min_rx = (min_rx - margin_x).max(0.0);
+        min_ry = (min_ry - margin_y).max(0.0);
+        max_rx = (max_rx + margin_x).min(spec.width as f64);
+        max_ry = (max_ry + margin_y).min(spec.height as f64);
 
         // Map pixel bbox to chunk indices
         let layout = &spec.layout;
@@ -517,6 +519,7 @@ pub fn convert(
                         &source_specs,
                         &source_bounds,
                         inverse_projs,
+                        resampling,
                     );
                     Ok((*job, chunks, selected))
                 },

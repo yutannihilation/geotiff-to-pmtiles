@@ -24,7 +24,7 @@ pub struct Cli {
     #[arg(long)]
     pub max_zoom: Option<u8>,
     /// Resampling method.
-    #[arg(long, value_enum, default_value_t = Resampling::Bilinear)]
+    #[arg(long, value_enum, default_value_t = Resampling::Average)]
     pub resampling: Resampling,
     /// Tile image format.
     #[arg(long = "tile-format", value_enum, default_value_t = TileFormat::Avif)]
@@ -74,4 +74,6 @@ pub enum PngCompression {
 pub enum Resampling {
     Nearest,
     Bilinear,
+    // Area-weighted mean of all source pixels covered by each output pixel (anti-aliased downsampling).
+    Average,
 }
