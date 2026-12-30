@@ -30,7 +30,7 @@ Options:
       --nodata <NODATA>          NoData value, e.g. "0" or "255,255,255"
       --min-zoom <MIN_ZOOM>      Minimum zoom level. If omitted, it is auto-determined
       --max-zoom <MAX_ZOOM>      Maximum zoom level. If omitted, defaults to min_zoom + 3
-      --resampling <RESAMPLING>  Resampling method [default: bilinear] [possible values: nearest, bilinear, average]
+      --resampling <RESAMPLING>  Resampling method [default: average] [possible values: nearest, bilinear, average]
       --tile-format <TILE_FORMAT>  Tile image format [default: avif] [possible values: avif, png, webp-lossless, webp-lossy]
       --cache-mb <CACHE_MB>      Global chunk cache size in MiB for TIFF partial reads [default: 128]
       --quality <AVIF_QUALITY>   AVIF quality in the range 1..=100 (higher is better quality, larger files) [default: 55]
@@ -49,7 +49,7 @@ geotiff-to-pmtiles -o /path/to/out.pmtiles /path/to/*.tif
 # specify zoom levels (defaults: min zoom auto, max zoom = min + 3)
 geotiff-to-pmtiles --min-zoom 14 --max-zoom 18 /path/to/*.tif
 
-# photo tiles (e.g. ortho): lossy AVIF + bilinear (default)
+# photo tiles (e.g. ortho): lossy AVIF + average (default)
 geotiff-to-pmtiles /path/to/*.tif
 
 # data tiles (e.g. DEM, land cover): lossless PNG + nearest
@@ -79,7 +79,7 @@ All tiles are 512×512 pixels. When using the tiles in a map viewer, set `tileSi
 - Resampling methods:
   - `nearest`: chooses nearest valid sample.
   - `bilinear`: weighted interpolation that ignores invalid/nodata neighbors.
-  - `average`: area-weighted mean of all source pixels covered by each output pixel, ignoring invalid/nodata pixels. Reduces aliasing (moiré, broken thin lines) at zoom levels where the source is downsampled.
+  - `average` (default): area-weighted mean of all source pixels covered by each output pixel, ignoring invalid/nodata pixels. Reduces aliasing (moiré, broken thin lines) at zoom levels where the source is downsampled, and equals `bilinear` where it is upsampled.
 
 ## Unsupported TIFF Features
 

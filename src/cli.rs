@@ -24,7 +24,7 @@ pub struct Cli {
     #[arg(long)]
     pub max_zoom: Option<u8>,
     /// Resampling method.
-    #[arg(long, value_enum, default_value_t = Resampling::Bilinear)]
+    #[arg(long, value_enum, default_value_t = Resampling::Average)]
     pub resampling: Resampling,
     /// Tile image format.
     #[arg(long = "tile-format", value_enum, default_value_t = TileFormat::Avif)]
