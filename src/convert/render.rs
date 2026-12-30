@@ -87,6 +87,8 @@ pub(super) fn source_margin(resampling: Resampling, mapping: &TileMapping) -> (f
         // Average reads each output pixel's footprint, whose half-extent is
         // 0.5 * (|column step| + |row step|). Inside a grid cell both steps are
         // interpolated between the cell's edges, so the longest cell edge bounds them.
+        // The 1.0 covers the half pixel the footprint's edge pixels extend beyond it and
+        // the minimum half-extent of 0.5.
         Resampling::Average => {
             let n = mapping.cells();
             let (mut col_x, mut col_y, mut row_x, mut row_y) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
@@ -240,8 +242,10 @@ fn advance_cursors(cursors: &mut [RowSampleCursor]) {
     }
 }
 
-/// Smallest footprint half-extent, so a degenerate footprint still covers the pixel under the cursor.
-const MIN_FOOTPRINT_HALF_EXTENT: f64 = 1e-6;
+/// Smallest footprint half-extent, in source pixels. A box one source pixel wide centered on
+/// the sample point overlaps its two neighbors by exactly the bilinear weights, so `Average`
+/// equals bilinear interpolation when upsampling instead of degenerating to nearest.
+const MIN_FOOTPRINT_HALF_EXTENT: f64 = 0.5;
 
 /// Length of the overlap of `[lo, hi]` with source pixel `k`, which covers `[k - 0.5, k + 0.5]`
 /// (pixel centers are at integer coordinates, matching `nearest` and `bilinear`).
@@ -320,7 +324,8 @@ fn accumulate_average(
 ) -> (AverageAccum, f64) {
     // The output pixel's footprint in source space is the parallelogram spanned by the
     // column step (dx, dy) and the row step (row_dx, row_dy). Approximate it by its
-    // axis-aligned bounding box and weight each source pixel by its overlap area.
+    // axis-aligned bounding box, at least one source pixel wide, and weight each source
+    // pixel by its overlap area.
     let hx = (0.5 * (c.dx.abs() + c.row_dx.abs())).max(MIN_FOOTPRINT_HALF_EXTENT);
     let hy = (0.5 * (c.dy.abs() + c.row_dy.abs())).max(MIN_FOOTPRINT_HALF_EXTENT);
     let area = 4.0 * hx * hy;
@@ -584,5 +589,111 @@ mod tests {
         }
         // The mean-step bound (bbox / denom) is too small for this mapping.
         assert!(worst_y > (max_y - min_y) / denom);
+    }
+
+    /// One 5x4 RGBA source split into 2x2 chunks, with a distinct value per pixel and channel.
+    fn test_source() -> (Vec<SourceSampler>, HashMap<ChunkKey, ChunkData>) {
+        let (width, height, chunk) = (5usize, 4usize, 2usize);
+        let chunks_across = width.div_ceil(chunk);
+        let chunks_down = height.div_ceil(chunk);
+        let mut chunk_map = HashMap::new();
+        for cy in 0..chunks_down {
+            for cx in 0..chunks_across {
+                let cw = chunk.min(width - cx * chunk);
+                let ch = chunk.min(height - cy * chunk);
+                let mut data = Vec::new();
+                for ly in 0..ch {
+                    for lx in 0..cw {
+                        let (x, y) = (cx * chunk + lx, cy * chunk + ly);
+                        let px = [x * 50, y * 60 + 7, (x * 37 + y * 91) % 256, 255];
+                        data.extend(px.map(|v| v as u8));
+                    }
+                }
+                chunk_map.insert(
+                    ChunkKey {
+                        source_idx: 0,
+                        chunk_idx: (cy * chunks_across + cx) as u32,
+                    },
+                    ChunkData {
+                        width: cw,
+                        height: ch,
+                        stride: 4,
+                        data,
+                    },
+                );
+            }
+        }
+        let reader = crate::convert::source::ChunkedTiffSampler {
+            width,
+            height,
+            chunk_w: chunk,
+            chunk_h: chunk,
+            chunks_across,
+            chunk_count: chunks_across * chunks_down,
+        };
+        (vec![SourceSampler { reader }], chunk_map)
+    }
+
+    fn cursor_at(x: f64, y: f64, step: f64) -> RowSampleCursor {
+        RowSampleCursor {
+            source_idx: 0,
+            x,
+            y,
+            dx: step,
+            dy: 0.0,
+            row_dx: 0.0,
+            row_dy: step,
+            row_ddx: 0.0,
+            row_ddy: 0.0,
+            next_switch: TILE_SIZE,
+        }
+    }
+
+    #[test]
+    fn average_equals_bilinear_when_upsampling() {
+        let (mut samplers, chunk_map) = test_source();
+        // Footprints from 1/64 of a source pixel up to exactly one source pixel.
+        for step in [1.0 / 64.0, 0.25, 1.0] {
+            // Positions inside, on the edges of, and just outside the raster.
+            for yi in -12..=44 {
+                for xi in -12..=54 {
+                    let (x, y) = (xi as f64 * 0.1, yi as f64 * 0.1);
+                    let c = cursor_at(x, y, step);
+                    let average = sample_average_multi(&samplers, &[c], None, &chunk_map);
+                    let bilinear = sample_bilinear_opt(&mut samplers, 0, x, y, None, &chunk_map)
+                        .unwrap()
+                        .unwrap_or([0, 0, 0, 0]);
+                    for ch in 0..4 {
+                        assert!(
+                            average[ch].abs_diff(bilinear[ch]) <= 1,
+                            "step {step} at ({x}, {y}): average {average:?} vs bilinear {bilinear:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn average_downsampling_is_the_area_weighted_mean() {
+        let (samplers, chunk_map) = test_source();
+        // A 2x2 px footprint centered on the corner shared by pixels (1..=2, 1..=2):
+        // each of the four is fully covered, across a chunk boundary in both axes.
+        let c = cursor_at(1.5, 1.5, 2.0);
+        let got = sample_average_multi(&samplers, &[c], None, &chunk_map);
+        // R = 50 * x -> mean of 50, 100; G = 60 * y + 7 -> mean of 67, 127.
+        assert_eq!((got[0], got[1], got[3]), (75, 97, 255));
+
+        // Shifted by half a pixel: columns 1, 2, 3 weigh 0.5, 1, 0.5.
+        let c = cursor_at(2.0, 1.5, 2.0);
+        let got = sample_average_multi(&samplers, &[c], None, &chunk_map);
+        assert_eq!((got[0], got[1], got[3]), (100, 97, 255));
+
+        // Nodata pixels are excluded and the rest renormalized: drop pixel (1, 1).
+        let nodata = NoDataSpec::Rgb(50, 67, 128);
+        let c = cursor_at(1.5, 1.5, 2.0);
+        let got = sample_average_multi(&samplers, &[c], Some(nodata), &chunk_map);
+        // R over (2,1), (1,2), (2,2) = (100 + 50 + 100) / 3.
+        assert_eq!((got[0], got[3]), (83, 255));
     }
 }
