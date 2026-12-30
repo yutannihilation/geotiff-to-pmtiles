@@ -1,12 +1,17 @@
 use std::collections::HashMap;
 
 use crate::cli::Resampling;
-use crate::resample::{NoDataSpec, Pt, lerp};
+use crate::resample::{NoDataSpec, TileMapping};
 
 use super::TILE_SIZE;
 use super::cache::{ChunkData, ChunkKey};
 use super::source::SourceSampler;
 
+/// Per-source sampling position for the current output row, advanced by one
+/// output pixel at a time. The mapping is piecewise bilinear, so the steps are
+/// constant (column step) or linear (row step) only inside one grid cell;
+/// `next_switch` is the pixel index at which the cursor must be re-seeded from
+/// the next cell.
 #[derive(Clone, Copy)]
 struct RowSampleCursor {
     source_idx: usize,
@@ -22,11 +27,12 @@ struct RowSampleCursor {
     /// Per-column change of `row_dx`/`row_dy`.
     row_ddx: f64,
     row_ddy: f64,
+    next_switch: usize,
 }
 
 pub(super) fn render_tile_chunked(
     sources: &mut [SourceSampler],
-    selected: &[(usize, [Pt; 4])],
+    selected: &[(usize, TileMapping)],
     resampling: Resampling,
     nodata: Option<NoDataSpec>,
     chunk_map: &HashMap<ChunkKey, ChunkData>,
@@ -72,23 +78,46 @@ pub(super) fn pixel_step_denom() -> f64 {
     (TILE_SIZE as f64 - 1.0).max(1.0)
 }
 
-/// Source pixels to load beyond a tile's raster-space bbox (`bbox_w` x `bbox_h`) so that
-/// every pixel `resampling` reads lies in a loaded chunk.
-pub(super) fn source_margin(resampling: Resampling, bbox_w: f64, bbox_h: f64) -> (f64, f64) {
+/// Source pixels to load beyond the raster-space bbox of a tile's `mapping` so that every
+/// pixel `resampling` reads lies in a loaded chunk.
+pub(super) fn source_margin(resampling: Resampling, mapping: &TileMapping) -> (f64, f64) {
     match resampling {
         // Bilinear reads one neighbor beyond the sample point.
         Resampling::Nearest | Resampling::Bilinear => (1.0, 1.0),
-        // Average reads each output pixel's footprint; its half-extent is at most bbox / denom.
+        // Average reads each output pixel's footprint, whose half-extent is
+        // 0.5 * (|column step| + |row step|). Inside a grid cell both steps are
+        // interpolated between the cell's edges, so the longest cell edge bounds them.
         Resampling::Average => {
-            let denom = pixel_step_denom();
-            (1.0 + bbox_w / denom, 1.0 + bbox_h / denom)
+            let n = mapping.cells();
+            let (mut col_x, mut col_y, mut row_x, mut row_y) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            for j in 0..=n {
+                for i in 0..=n {
+                    let p = mapping.point(i, j);
+                    if i < n {
+                        let q = mapping.point(i + 1, j);
+                        col_x = col_x.max((q.x - p.x).abs());
+                        col_y = col_y.max((q.y - p.y).abs());
+                    }
+                    if j < n {
+                        let q = mapping.point(i, j + 1);
+                        row_x = row_x.max((q.x - p.x).abs());
+                        row_y = row_y.max((q.y - p.y).abs());
+                    }
+                }
+            }
+            // One output pixel is n / denom of a cell edge.
+            let half_step = 0.5 * n as f64 / pixel_step_denom();
+            (
+                1.0 + (col_x + row_x) * half_step,
+                1.0 + (col_y + row_y) * half_step,
+            )
         }
     }
 }
 
 fn fill_tile(
     out: &mut [u8],
-    selected: &[(usize, [Pt; 4])],
+    selected: &[(usize, TileMapping)],
     mut sample: impl FnMut(&[RowSampleCursor]) -> Result<[u8; 4], Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Render one TILE_SIZE x TILE_SIZE output tile in scanline order.
@@ -102,9 +131,44 @@ fn fill_tile(
     {
         let v = if TILE_SIZE > 1 { j as f64 / denom } else { 0.0 };
         refill_row_cursors(&mut cursors, selected, v, denom);
-        for dst in row.as_chunks_mut::<4>().0 {
-            *dst = sample(&cursors)?;
-            advance_cursors(&mut cursors);
+        render_row(&mut cursors, selected, v, denom, row, &mut sample)?;
+    }
+    Ok(())
+}
+
+/// Render one output row. The row is processed in segments between cell
+/// switches of any source's cursor, so the inner loop is a plain additive step.
+fn render_row<F>(
+    cursors: &mut [RowSampleCursor],
+    selected: &[(usize, TileMapping)],
+    v: f64,
+    denom: f64,
+    row: &mut [u8],
+    mut sample: F,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    F: FnMut(&[RowSampleCursor]) -> Result<[u8; 4], Box<dyn std::error::Error>>,
+{
+    let mut i = 0;
+    while i < TILE_SIZE {
+        let seg_end = cursors
+            .iter()
+            .map(|c| c.next_switch)
+            .min()
+            .unwrap_or(TILE_SIZE)
+            .min(TILE_SIZE);
+        for i in i..seg_end {
+            let px = sample(cursors)?;
+            row[i * 4..i * 4 + 4].copy_from_slice(&px);
+            advance_cursors(cursors);
+        }
+        i = seg_end;
+        if i < TILE_SIZE {
+            for (c, (_, mapping)) in cursors.iter_mut().zip(selected) {
+                if i >= c.next_switch {
+                    *c = seed_cursor(c.source_idx, mapping, v, i, denom);
+                }
+            }
         }
     }
     Ok(())
@@ -112,39 +176,62 @@ fn fill_tile(
 
 fn refill_row_cursors(
     cursors: &mut Vec<RowSampleCursor>,
-    selected: &[(usize, [Pt; 4])],
+    selected: &[(usize, TileMapping)],
     v: f64,
     denom: f64,
 ) {
-    // Precompute per-row affine stepping so inner loops use only additions.
+    // Seed one cursor per source at the first pixel of the row.
     cursors.clear();
-    for (source_idx, corners) in selected {
-        let left = lerp(corners[0], corners[3], v);
-        let right = lerp(corners[1], corners[2], v);
-        let dx = (right.x - left.x) / denom;
-        let dy = (right.y - left.y) / denom;
-        // The corner mapping is bilinear in (u, v), so the per-row step is
-        // lerp(LL - UL, LR - UR, u) / denom: constant down a column, linear along a row.
-        let left_row_x = (corners[3].x - corners[0].x) / denom;
-        let left_row_y = (corners[3].y - corners[0].y) / denom;
-        let right_row_x = (corners[2].x - corners[1].x) / denom;
-        let right_row_y = (corners[2].y - corners[1].y) / denom;
-        cursors.push(RowSampleCursor {
-            source_idx: *source_idx,
-            x: left.x,
-            y: left.y,
-            dx,
-            dy,
-            row_dx: left_row_x,
-            row_dy: left_row_y,
-            row_ddx: (right_row_x - left_row_x) / denom,
-            row_ddy: (right_row_y - left_row_y) / denom,
-        });
+    for (source_idx, mapping) in selected {
+        cursors.push(seed_cursor(*source_idx, mapping, v, 0, denom));
+    }
+}
+
+/// Cursor positioned exactly at output pixel `i` of the row at UV `v`, with the
+/// per-pixel steps for the grid cell containing that pixel.
+fn seed_cursor(
+    source_idx: usize,
+    mapping: &TileMapping,
+    v: f64,
+    i: usize,
+    denom: f64,
+) -> RowSampleCursor {
+    let n = mapping.cells() as f64;
+    let u = i as f64 / denom;
+    let cu = mapping.cell_index(u);
+    let cv = mapping.cell_index(v);
+    let (left, right) = mapping.row_segment(v, cu);
+    let lu = u * n - cu as f64;
+    // First pixel index whose u lies in the next cell; the last cell runs to the row end.
+    let next_switch = if cu + 1 == mapping.cells() {
+        TILE_SIZE
+    } else {
+        (((cu + 1) as f64 * denom / n).ceil() as usize).max(i + 1)
+    };
+    // One output pixel advances u (or v) by 1/denom, i.e. n/denom of the cell width.
+    let step = n / denom;
+    // The cell is bilinear, so the per-row step is the cell's left edge vector at lu = 0 and
+    // its right edge vector at lu = 1: constant down the cell, linear along the row.
+    let (ul, ur) = (mapping.point(cu, cv), mapping.point(cu + 1, cv));
+    let (ll, lr) = (mapping.point(cu, cv + 1), mapping.point(cu + 1, cv + 1));
+    let (left_row_x, left_row_y) = ((ll.x - ul.x) * step, (ll.y - ul.y) * step);
+    let (right_row_x, right_row_y) = ((lr.x - ur.x) * step, (lr.y - ur.y) * step);
+    RowSampleCursor {
+        source_idx,
+        x: left.x + (right.x - left.x) * lu,
+        y: left.y + (right.y - left.y) * lu,
+        dx: (right.x - left.x) * step,
+        dy: (right.y - left.y) * step,
+        row_dx: left_row_x + (right_row_x - left_row_x) * lu,
+        row_dy: left_row_y + (right_row_y - left_row_y) * lu,
+        row_ddx: (right_row_x - left_row_x) * step,
+        row_ddy: (right_row_y - left_row_y) * step,
+        next_switch,
     }
 }
 
 fn advance_cursors(cursors: &mut [RowSampleCursor]) {
-    // Hot-path update used once per output pixel.
+    // Hot-path update used once per output pixel inside a grid cell.
     for c in cursors {
         c.x += c.dx;
         c.y += c.dy;
@@ -387,4 +474,115 @@ fn sample_bilinear_opt(
         out[c] = (acc[c] / wsum).round().clamp(0.0, 255.0) as u8;
     }
     Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resample::Pt;
+
+    #[test]
+    fn render_row_cursors_match_mapping_eval_for_every_pixel() {
+        // Two sources with different cell counts: a curved one (refines) and an affine one (1 cell).
+        let curved = |u: f64, v: f64| Pt {
+            x: 100.0 + 512.0 * u + 30.0 * u * u - 5.0 * v,
+            y: 7.0 + 512.0 * v + 40.0 * v * v + 3.0 * u,
+        };
+        let affine = |u: f64, v: f64| Pt {
+            x: 1000.0 + 256.0 * u,
+            y: 2000.0 + 256.0 * v,
+        };
+        let selected = vec![
+            (
+                3usize,
+                TileMapping::refine(0.125, TILE_SIZE, |u, v| Ok(curved(u, v))).unwrap(),
+            ),
+            (
+                7usize,
+                TileMapping::refine(0.125, TILE_SIZE, |u, v| Ok(affine(u, v))).unwrap(),
+            ),
+        ];
+        assert!(selected[0].1.cells() > 1);
+        assert_eq!(selected[1].1.cells(), 1);
+        let denom = (TILE_SIZE as f64 - 1.0).max(1.0);
+
+        for j in [0usize, 1, 200, TILE_SIZE - 1] {
+            let v = j as f64 / denom;
+            let mut cursors = Vec::new();
+            refill_row_cursors(&mut cursors, &selected, v, denom);
+            let mut row = vec![0u8; TILE_SIZE * 4];
+            let mut seen = Vec::new();
+            render_row(&mut cursors, &selected, v, denom, &mut row, |cursors| {
+                seen.push(cursors.to_vec());
+                Ok([1, 2, 3, 4])
+            })
+            .unwrap();
+
+            assert_eq!(seen.len(), TILE_SIZE);
+            assert_eq!(row, [1u8, 2, 3, 4].repeat(TILE_SIZE));
+            for (i, cursors) in seen.iter().enumerate() {
+                let u = i as f64 / denom;
+                for (c, (source_idx, mapping)) in cursors.iter().zip(&selected) {
+                    assert_eq!(c.source_idx, *source_idx);
+                    let want = mapping.eval(u, v);
+                    assert!(
+                        (c.x - want.x).abs() < 1e-6 && (c.y - want.y).abs() < 1e-6,
+                        "row {j} px {i} source {source_idx}: cursor ({}, {}) vs eval ({}, {})",
+                        c.x,
+                        c.y,
+                        want.x,
+                        want.y
+                    );
+                    // The row step is the mapping's change over one output row. Sample it a
+                    // fraction of a row away so both points stay in the same grid cell.
+                    let frac = 1e-3;
+                    let below = mapping.eval(u, v + frac / denom);
+                    let (want_dx, want_dy) = ((below.x - want.x) / frac, (below.y - want.y) / frac);
+                    assert!(
+                        (c.row_dx - want_dx).abs() < 1e-6 && (c.row_dy - want_dy).abs() < 1e-6,
+                        "row {j} px {i} source {source_idx}: row step ({}, {}) vs eval ({want_dx}, {want_dy})",
+                        c.row_dx,
+                        c.row_dy,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn average_margin_covers_every_footprint() {
+        // Strongly non-uniform mapping (like Web Mercator -> geographic at low zoom): the
+        // step near the bottom of the tile is far larger than the bbox-wide mean step.
+        let exact = |u: f64, v: f64| Pt {
+            x: 4000.0 * u + 20.0 * v,
+            y: 50.0 * (4.0 * v).exp() + 10.0 * u,
+        };
+        let mapping = TileMapping::refine(0.125, TILE_SIZE, |u, v| Ok(exact(u, v))).unwrap();
+        assert!(mapping.cells() > 1);
+        let (margin_x, margin_y) = source_margin(Resampling::Average, &mapping);
+        let (min_x, min_y, max_x, max_y) = mapping.bbox();
+        let selected = vec![(0usize, mapping)];
+        let denom = pixel_step_denom();
+
+        let mut worst_y = 0.0_f64;
+        for j in 0..TILE_SIZE {
+            let v = j as f64 / denom;
+            let mut cursors = Vec::new();
+            refill_row_cursors(&mut cursors, &selected, v, denom);
+            let mut row = vec![0u8; TILE_SIZE * 4];
+            render_row(&mut cursors, &selected, v, denom, &mut row, |cursors| {
+                let c = &cursors[0];
+                let hx = 0.5 * (c.dx.abs() + c.row_dx.abs());
+                let hy = 0.5 * (c.dy.abs() + c.row_dy.abs());
+                worst_y = worst_y.max(hy);
+                // Footprint plus the half pixel its edge pixels extend beyond it.
+                assert!(c.x - hx - 0.5 >= min_x - margin_x && c.x + hx + 0.5 <= max_x + margin_x);
+                assert!(c.y - hy - 0.5 >= min_y - margin_y && c.y + hy + 0.5 <= max_y + margin_y);
+                Ok([0, 0, 0, 0])
+            })
+            .unwrap();
+        }
+        // The mean-step bound (bbox / denom) is too small for this mapping.
+        assert!(worst_y > (max_y - min_y) / denom);
+    }
 }
