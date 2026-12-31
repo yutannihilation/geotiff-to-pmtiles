@@ -1,9 +1,13 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 
-use tiff::decoder::{Decoder, DecodingResult};
+use tiff::ColorType;
+use tiff::decoder::{Decoder, DecodingResult, ifd};
+use tiff::tags::Tag;
 
 use super::cache::{ChunkData, ChunkKey};
+
+pub(super) const TAG_YCBCR_COEFFICIENTS: Tag = Tag::Unknown(529);
 
 /// Minimal chunk layout extracted from a tiff::decoder::Decoder.
 /// Replaces the tiff-compio ChunkLayout with only the fields this crate needs.
@@ -119,6 +123,52 @@ fn normalize_slice<T>(data: &[T], to_f64: impl Fn(&T) -> f64) -> Vec<u8> {
             (t * 255.0).round() as u8
         })
         .collect()
+}
+
+/// Return an error if the image is YCbCr of a kind that [`ycbcr_to_rgb()`] can't convert.
+/// Images of other color types are always accepted.
+pub(super) fn check_ycbcr_support<R: Read + Seek>(
+    decoder: &mut Decoder<R>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ColorType::YCbCr(bits) = decoder.colortype()? else {
+        return Ok(());
+    };
+    if bits != 8 {
+        return Err(format!("YCbCr with {bits} bits per sample").into());
+    }
+
+    // ITU-R BT.601, which is also the default when the tag is missing.
+    const STANDARD: [f64; 3] = [0.299, 0.587, 0.114];
+    let is_standard = |(value, standard): (&ifd::Value, f64)| {
+        matches!(value, ifd::Value::Rational(n, d)
+            if (f64::from(*n) / f64::from(*d) - standard).abs() < 1e-3)
+    };
+    match decoder.find_tag(TAG_YCBCR_COEFFICIENTS)? {
+        None => Ok(()),
+        Some(ifd::Value::List(values))
+            if values.len() == STANDARD.len() && values.iter().zip(STANDARD).all(is_standard) =>
+        {
+            Ok(())
+        }
+        Some(value) => Err(format!("non-standard YCbCrCoefficients {value:?}").into()),
+    }
+}
+
+/// Convert interleaved 8-bit YCbCr (ITU-R BT.601, full range) to RGB in place.
+///
+/// The `tiff` crate decompresses JPEG and upsamples the chroma, but leaves the color as is.
+/// Uses the same 16-bit fixed-point arithmetic as libjpeg.
+pub(super) fn ycbcr_to_rgb(data: &mut [u8]) {
+    const HALF: i32 = 1 << 15;
+    for px in data.as_chunks_mut::<3>().0 {
+        let y = i32::from(px[0]);
+        let cb = i32::from(px[1]) - 128;
+        let cr = i32::from(px[2]) - 128;
+        let r = y + ((91881 * cr + HALF) >> 16); // 1.402
+        let g = y + ((-22554 * cb - 46802 * cr + HALF) >> 16); // 0.34414, 0.71414
+        let b = y + ((116130 * cb + HALF) >> 16); // 1.772
+        *px = [r, g, b].map(|v| v.clamp(0, 255) as u8);
+    }
 }
 
 pub(super) struct SourceSampler {

@@ -91,7 +91,11 @@ which positions are bilinearly interpolated.
 
 Matched nodata pixels are treated as transparent (`alpha=0`) and excluded from interpolation.
 
+## YCbCr Color
+
+YCbCr sources, which are mostly JPEG-compressed, are converted to RGB once when a chunk is decoded, so nodata matching and resampling always work on RGB. The `tiff` crate decompresses the JPEG and upsamples the chroma. The conversion is that of ITU-R BT.601 with full-range values.
+
 ## Unsupported Features
 
 - **Planar TIFF** (`PlanarConfiguration=2`): rejected at load time. Only chunky/interleaved layout is supported.
-- **JPEG-in-TIFF** (compression 7): not implemented. Use Deflate or LZW compressed inputs instead. YCbCr color is rejected at load time.
+- **Some kinds of YCbCr color**: rejected at load time. See `README.md` for the list.
