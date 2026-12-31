@@ -103,7 +103,6 @@ pub(super) const WGS84_EQUIVALENT_DATUMS: &[i64] = &[
     1391, // EUREF-FIN
     1392, // Uzbekistan Geodetic Datum 2024
     1394, // BES2020 Sint Eustatius
-    1396, // Bonaire
     1397, // Bonaire 2004
     1401, // Uganda Geodetic Reference Frame
     1402, // Liberia Reference Frame 2021

@@ -9,9 +9,11 @@
 EPSG CRS definitions do not say how a datum relates to WGS 84, so the tool needs
 to know which datums can be used without a shift. This asks PROJ: for every EPSG
 geographic 2D CRS, points across the area of use are transformed to WGS 84, and
-the datum is listed if none of them moves by MAX_SHIFT_M or more. PROJ's fallback
-for when it knows no transformation ("ballpark") is disallowed because it also
-looks like a zero shift.
+the datum is listed if all of them are within MAX_SHIFT_M of the result with
++towgs84=0,0,0, which is what the tool uses for the listed datums. That is not
+the same as unchanged coordinates if the ellipsoid differs from WGS 84 (e.g.
+Bonaire). PROJ's fallback for when it knows no transformation ("ballpark") is
+disallowed because it also looks like a zero shift.
 """
 
 import math
@@ -29,11 +31,18 @@ GEOD = Geod(ellps="WGS84")
 
 
 def max_shift(crs, area):
-    """Largest displacement in metres, or None if there is no known transformation."""
+    """Largest error of +towgs84=0,0,0 in metres, or None if there is no known
+    transformation."""
     try:
         to_wgs84 = Transformer.from_crs(crs, 4326, always_xy=True, allow_ballpark=False)
     except pyproj.exceptions.ProjError:
         return None
+    ellps = crs.ellipsoid
+    zero_shift = Transformer.from_crs(
+        f"+proj=longlat +a={ellps.semi_major_metre} +b={ellps.semi_minor_metre} +towgs84=0,0,0",
+        4326,
+        always_xy=True,
+    )
     unit = math.degrees(crs.axis_info[0].unit_conversion_factor)
     pm = crs.prime_meridian
     pm_deg = math.degrees(pm.longitude * pm.unit_conversion_factor)
@@ -46,7 +55,7 @@ def max_shift(crs, area):
             x, y = to_wgs84.transform((lon - pm_deg) / unit, lat / unit)
             if not (math.isfinite(x) and math.isfinite(y)):
                 return None
-            worst = max(worst, GEOD.inv(lon, lat, x, y)[2])
+            worst = max(worst, GEOD.inv(*zero_shift.transform(lon, lat), x, y)[2])
     return worst
 
 
