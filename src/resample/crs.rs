@@ -1,7 +1,7 @@
 //! Source CRS: resolves EPSG codes and PROJ strings, and transforms coordinates
 //! to and from Web Mercator.
 
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::LazyLock;
 
 use epsg_utils::crs::{AuthorityId, Crs as CrsDefinition, Datum, SingleCrs};
@@ -35,6 +35,7 @@ pub(crate) struct Crs {
     proj: Proj,
     /// WGS 84 longitude/latitude to transform `proj` from and to.
     wgs84: &'static Proj,
+    is_web_mercator: bool,
     approximate_shift: Option<ApproximateShift>,
 }
 
@@ -105,6 +106,7 @@ impl Crs {
         }
 
         Ok(Self {
+            is_web_mercator: code == 3857,
             approximate_shift,
             ..Self::new(name, &proj_string)?
         })
@@ -131,6 +133,7 @@ impl Crs {
             name,
             proj,
             wgs84,
+            is_web_mercator: false,
             approximate_shift: None,
         })
     }
@@ -149,21 +152,31 @@ impl Crs {
         ))
     }
 
+    /// The result can be slightly outside of the world: the edges of a raster can exceed
+    /// ±180° or ±90° by half a pixel or by a rounding error, and must not flip to the
+    /// opposite side.
     pub(crate) fn to_web_mercator(
         &self,
         x: f64,
         y: f64,
     ) -> Result<(f64, f64), Box<dyn std::error::Error>> {
-        let (x, y) = if self.proj.is_latlong() {
-            (x.to_radians(), y.to_radians())
-        } else {
-            (x, y)
-        };
-        let (mut lon, lat) = transform(&self.proj, self.wgs84, x, y)?;
-        // Allow a tiny overshoot so that 180° does not flip to -180°.
-        if lon.abs() > PI + 1e-12 {
-            lon = (lon + PI).rem_euclid(TAU) - PI;
+        if self.is_web_mercator {
+            return finite(x, y);
         }
+        let (lon, lat) = if self.proj.is_latlong() {
+            let x = x.to_radians();
+            let y = y.to_radians().clamp(-FRAC_PI_2, FRAC_PI_2);
+            let (lon, lat) = transform(&self.proj, self.wgs84, x, y)?;
+            (unwrap_longitude(lon, x), lat)
+        } else {
+            let (lon, lat) = transform(&self.proj, self.wgs84, x, y)?;
+            // Allow a tiny overshoot so that 180° does not flip to -180°.
+            if lon.abs() > PI + 1e-12 {
+                ((lon + PI).rem_euclid(TAU) - PI, lat)
+            } else {
+                (lon, lat)
+            }
+        };
         finite(EARTH_RADIUS * lon, EARTH_RADIUS * lat.tan().asinh())
     }
 
@@ -175,9 +188,8 @@ impl Crs {
         let (lon, lat) = web_mercator_to_lonlat_radians(x, y);
         let (x, y) = transform(self.wgs84, &self.proj, lon, lat)?;
         if self.proj.is_latlong() {
-            // A datum shift can flip the sign at the antimeridian, which would tear
-            // the tile apart. Stay on the side where the point came from.
-            let x = x + TAU * ((lon - x) / TAU).round();
+            // Otherwise, the tile would be torn apart at the antimeridian.
+            let x = unwrap_longitude(x, lon);
             finite(x.to_degrees(), y.to_degrees())
         } else {
             finite(x, y)
@@ -195,6 +207,12 @@ pub(crate) fn web_mercator_to_lonlat(x: f64, y: f64) -> (f64, f64) {
 // ±180° (the edge of the outermost tiles) and rejects the poles.
 fn web_mercator_to_lonlat_radians(x: f64, y: f64) -> (f64, f64) {
     (x / EARTH_RADIUS, (y / EARTH_RADIUS).sinh().atan())
+}
+
+/// Undo the flip between 180° and -180° that a datum shift can cause, by choosing the
+/// equivalent of `lon` nearest to the longitude before the shift. Angles are in radians.
+fn unwrap_longitude(lon: f64, original: f64) -> f64 {
+    lon + TAU * ((original - lon) / TAU).round()
 }
 
 /// Transform a point between CRSs. Angles are in radians.
@@ -424,6 +442,36 @@ mod tests {
         assert!((x - EDGE).abs() < 1e-6 && y > EDGE);
         let (x, _) = wgs84.to_web_mercator(-180.0, -90.0).unwrap();
         assert!((x + EDGE).abs() < 1e-6);
+    }
+
+    #[test]
+    fn raster_edges_slightly_outside_of_the_world_do_not_flip() {
+        const EDGE: f64 = EARTH_RADIUS * PI;
+        // Rounding error, and half a pixel
+        for overshoot in [0.02, 50_000.0] {
+            let crs = Crs::parse("EPSG:3857").unwrap();
+            for x in [EDGE + overshoot, -EDGE - overshoot] {
+                assert_eq!(crs.to_web_mercator(x, 0.0).unwrap(), (x, 0.0));
+            }
+        }
+        for def in [
+            "EPSG:4326",
+            "+proj=longlat +ellps=intl +towgs84=59.47,-5.04,187.44",
+        ] {
+            let crs = Crs::parse(def).unwrap();
+            for sign in [1.0, -1.0] {
+                for overshoot in [1e-6, 0.25] {
+                    let lon = sign * (180.0 + overshoot);
+                    let (x, _) = crs.to_web_mercator(lon, 0.0).unwrap();
+                    let got = web_mercator_to_lonlat(x, 0.0).0;
+                    assert!((got - lon).abs() < 0.01, "{def}: {lon} -> {got}");
+
+                    let lat = sign * (90.0 + overshoot);
+                    let (_, y) = crs.to_web_mercator(10.0, lat).unwrap();
+                    assert!(y * sign > EDGE, "{def}: {lat} -> {y}");
+                }
+            }
+        }
     }
 
     fn parse_error(def: &str) -> String {
