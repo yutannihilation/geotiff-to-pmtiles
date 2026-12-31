@@ -369,8 +369,6 @@ pub fn convert(
     let mut max_lat = f64::NEG_INFINITY;
     for p in &corners_merc {
         let (lon, lat) = web_mercator_to_lonlat(p.x, p.y);
-        // Raster edges can be slightly outside of the world.
-        let lon = lon.clamp(-180.0, 180.0);
         min_lon = min_lon.min(lon);
         min_lat = min_lat.min(lat);
         max_lon = max_lon.max(lon);

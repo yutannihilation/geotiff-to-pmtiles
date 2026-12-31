@@ -1,7 +1,7 @@
 //! Source CRS: resolves EPSG codes and PROJ strings, and transforms coordinates
 //! to and from Web Mercator.
 
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::{FRAC_PI_2, TAU};
 use std::sync::LazyLock;
 
 use epsg_utils::crs::{AuthorityId, Crs as CrsDefinition, Datum, SingleCrs};
@@ -35,7 +35,6 @@ pub(crate) struct Crs {
     proj: Proj,
     /// WGS 84 longitude/latitude to transform `proj` from and to.
     wgs84: &'static Proj,
-    is_web_mercator: bool,
     approximate_shift: Option<ApproximateShift>,
 }
 
@@ -106,7 +105,6 @@ impl Crs {
         }
 
         Ok(Self {
-            is_web_mercator: code == 3857,
             approximate_shift,
             ..Self::new(name, &proj_string)?
         })
@@ -123,8 +121,17 @@ impl Crs {
     }
 
     fn new(name: String, proj_string: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let proj = Proj::from_proj_string(proj_string)
-            .map_err(|e| format!("CRS `{name}` is not supported: {e}"))?;
+        let parse = |s: &str| {
+            Proj::from_proj_string(s).map_err(|e| format!("CRS `{name}` is not supported: {e}"))
+        };
+        let mut proj = parse(proj_string)?;
+        // The edges of these projections are ±180°. Do not wrap coordinates beyond them.
+        if matches!(proj.projname(), "merc" | "webmerc" | "eqc" | "cea")
+            && proj.longitude_of_origin() == 0.0
+            && proj.from_greenwich() == 0.0
+        {
+            proj = parse(&format!("{proj_string} +over"))?;
+        }
         let null_grid = proj_string
             .split_whitespace()
             .any(|param| param == "+nadgrids=@null");
@@ -133,7 +140,6 @@ impl Crs {
             name,
             proj,
             wgs84,
-            is_web_mercator: false,
             approximate_shift: None,
         })
     }
@@ -160,23 +166,17 @@ impl Crs {
         x: f64,
         y: f64,
     ) -> Result<(f64, f64), Box<dyn std::error::Error>> {
-        if self.is_web_mercator {
-            return finite(x, y);
-        }
+        let clamp_latitude = |lat: f64| lat.clamp(-FRAC_PI_2, FRAC_PI_2);
         let (lon, lat) = if self.proj.is_latlong() {
             let x = x.to_radians();
-            let y = y.to_radians().clamp(-FRAC_PI_2, FRAC_PI_2);
+            // A datum shift fails beyond the poles
+            let y = clamp_latitude(y.to_radians());
             let (lon, lat) = transform(&self.proj, self.wgs84, x, y)?;
             (unwrap_longitude(lon, x), lat)
         } else {
-            let (lon, lat) = transform(&self.proj, self.wgs84, x, y)?;
-            // Allow a tiny overshoot so that 180° does not flip to -180°.
-            if lon.abs() > PI + 1e-12 {
-                ((lon + PI).rem_euclid(TAU) - PI, lat)
-            } else {
-                (lon, lat)
-            }
+            transform(&self.proj, self.wgs84, x, y)?
         };
+        let lat = clamp_latitude(lat);
         finite(EARTH_RADIUS * lon, EARTH_RADIUS * lat.tan().asinh())
     }
 
@@ -315,6 +315,7 @@ fn has_datum_shift(proj_string: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resample::ORIGIN_SHIFT as EDGE;
 
     /// Expected values are from PROJ 9.8.1.
     #[test]
@@ -420,7 +421,6 @@ mod tests {
 
     #[test]
     fn antimeridian_and_poles_do_not_wrap_or_fail() {
-        const EDGE: f64 = EARTH_RADIUS * PI;
         for def in [
             "EPSG:4326",
             "EPSG:6668",
@@ -446,12 +446,31 @@ mod tests {
 
     #[test]
     fn raster_edges_slightly_outside_of_the_world_do_not_flip() {
-        const EDGE: f64 = EARTH_RADIUS * PI;
-        // Rounding error, and half a pixel
-        for overshoot in [0.02, 50_000.0] {
-            let crs = Crs::parse("EPSG:3857").unwrap();
-            for x in [EDGE + overshoot, -EDGE - overshoot] {
-                assert_eq!(crs.to_web_mercator(x, 0.0).unwrap(), (x, 0.0));
+        // (CRS, x of 180°, y beyond the pole if the projection has one)
+        for (def, x_180, y) in [
+            ("EPSG:3857", EDGE, None),
+            (
+                "+proj=merc +a=6378137 +b=6378137 +nadgrids=@null",
+                EDGE,
+                None,
+            ),
+            ("EPSG:3395", EDGE, None),
+            ("EPSG:4087", EDGE, Some(EDGE / 2.0 + 50_000.0)),
+            ("EPSG:6933", 17_367_530.445, None),
+        ] {
+            let crs = Crs::parse(def).unwrap();
+            for sign in [1.0, -1.0] {
+                // Rounding error, and half a pixel
+                for overshoot in [0.02, 50_000.0] {
+                    let (x, _) = crs
+                        .to_web_mercator(sign * (x_180 + overshoot), 0.0)
+                        .unwrap();
+                    assert!(x * sign > EDGE, "{def}: {x}");
+                }
+                if let Some(y) = y {
+                    let (_, y) = crs.to_web_mercator(0.0, sign * y).unwrap();
+                    assert!(y * sign > EDGE, "{def}: {y}");
+                }
             }
         }
         for def in [

@@ -1,7 +1,7 @@
 use tiff::decoder::Decoder;
 use tiff::tags::Tag;
 
-use super::{Crs, GeoTransform, Georef, Pt, TILE_SIZE, TileBounds, TileMapping};
+use super::{Crs, GeoTransform, Georef, ORIGIN_SHIFT, Pt, TILE_SIZE, TileBounds, TileMapping};
 
 // Well-known TIFF/GeoTIFF tag IDs not defined in the `tiff` crate.
 pub(crate) const TAG_PLANAR_CONFIGURATION: Tag = Tag::Unknown(284);
@@ -48,6 +48,8 @@ fn source_corners_merc_from_dims(
     let mut out = [Pt { x: 0.0, y: 0.0 }; 4];
     for (i, p) in corners_src.iter().enumerate() {
         let (x, y) = georef.source_crs.to_web_mercator(p.x, p.y)?;
+        // Raster edges can be slightly outside of the world.
+        let x = x.clamp(-ORIGIN_SHIFT, ORIGIN_SHIFT);
         out[i] = Pt { x, y };
     }
     Ok(out)

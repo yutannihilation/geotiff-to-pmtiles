@@ -2,6 +2,9 @@ use std::path::PathBuf;
 
 use super::Crs;
 
+/// Half of the width of the world in Web Mercator metres, i.e. x of 180°.
+pub(crate) const ORIGIN_SHIFT: f64 = 20_037_508.342_789_244;
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Pt {
     pub(crate) x: f64,
@@ -141,7 +144,6 @@ pub(crate) struct SourceMetadata {
 
 pub(crate) fn zoom_for_tile_size(required_size: f64) -> u8 {
     const MAX_ZOOM: u8 = 24;
-    const ORIGIN_SHIFT: f64 = 20_037_508.342_789_244;
     let world_size = 2.0 * ORIGIN_SHIFT;
 
     // Search from fine -> coarse and return first zoom whose tile edge can cover required size.
@@ -156,7 +158,6 @@ pub(crate) fn zoom_for_tile_size(required_size: f64) -> u8 {
 }
 
 pub(crate) fn webmerc_to_tile(x: f64, y: f64, z: u8) -> (u32, u32) {
-    const ORIGIN_SHIFT: f64 = 20_037_508.342_789_244;
     let n = (1_u32 << z) as f64;
 
     // Clamp to avoid mapping exact world boundary to out-of-range tile index (n).
@@ -338,7 +339,6 @@ pub(crate) struct TileBounds {
 }
 
 pub(crate) fn tile_bounds_webmerc(z: u8, x: u32, y: u32) -> TileBounds {
-    const ORIGIN_SHIFT: f64 = 20_037_508.342_789_244;
     let n = (1_u32 << z) as f64;
     let tile_size = (2.0 * ORIGIN_SHIFT) / n;
 
@@ -435,7 +435,6 @@ mod tests {
 
     #[test]
     fn zoom_for_tile_size_respects_bounds() {
-        const ORIGIN_SHIFT: f64 = 20_037_508.342_789_244;
         let world_size = 2.0 * ORIGIN_SHIFT;
         assert_eq!(zoom_for_tile_size(world_size), 0);
 
@@ -447,7 +446,6 @@ mod tests {
 
     #[test]
     fn webmerc_to_tile_clamps_world_edges() {
-        const ORIGIN_SHIFT: f64 = 20_037_508.342_789_244;
         let (x0, y0) = webmerc_to_tile(-ORIGIN_SHIFT, ORIGIN_SHIFT, 2);
         assert_eq!((x0, y0), (0, 0));
 
@@ -570,7 +568,6 @@ mod tests {
 
     #[test]
     fn tile_bounds_for_world_tile_are_correct() {
-        const ORIGIN_SHIFT: f64 = 20_037_508.342_789_244;
         let b = tile_bounds_webmerc(0, 0, 0);
         assert_close(b.ul.x, -ORIGIN_SHIFT);
         assert_close(b.ul.y, ORIGIN_SHIFT);
