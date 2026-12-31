@@ -43,19 +43,30 @@ which positions are bilinearly interpolated.
 - The exact mapping is evaluated at the midpoints that a `2 * cells` grid would
   add; if the interpolation error there exceeds `MAX_REPROJECTION_ERROR_PX`
   (0.125 output pixels, converted to source pixels with the tile's shortest edge
-  scale), `cells` doubles and the pass repeats. `cells` is capped at 64.
+  scale; the ends of an edge can be the same place at z0, so edges are measured
+  via their midpoints), `cells` doubles and the pass repeats. `cells` is capped at 64.
   The edge scale is a tile-wide average, so where the local scale is smaller
   (e.g. the high-latitude side of a coarse tile) the true error can exceed the
   target by roughly 15%; this is accepted for simplicity.
-- Fine zoom levels typically stay at `cells = 1` (9 reprojections per tile and
+- With `cells = 1`, 4 more points are checked. The z0 tile is symmetric about the
+  equator, so the error is zero at all of the first midpoints.
+- Fine zoom levels typically stay at `cells = 1` (13 reprojections per tile and
   source); coarse levels use 16–32 cells, up to the cap of 64 (a warning is
   printed when the cap is hit without meeting the target).
 - Rendering steps each row additively inside a cell and re-seeds the cursor at
   cell boundaries; overall throughput is within a few percent of the old
   corner-only mapping.
-- If a source cannot be mapped for a tile (reprojection error, collapsed tile), the
-  source is skipped for that tile and a warning is printed.
-- The chunk bounding box for prefetching is taken over all control points.
+- A coarse tile can reach far outside the area where the source CRS is usable. If a
+  point can't be projected, the grid is refined to 64 cells and only the cells
+  touching such points are left out (transparent).
+- In a grid of 64 cells, a cell is also left out if its center doesn't come back to the
+  same cell when it is transformed to the source CRS and back. This is the case where
+  the projection is cut open (a cell with corners on both sides would span the whole
+  source) or returns the same coordinates for two places (e.g. EPSG:2056 for the
+  antipode of Switzerland).
+- If no cell is left or the tile collapses to a point, the source is skipped for that
+  tile and a warning is printed.
+- The chunk bounding box for prefetching is taken over the remaining cells.
 
 ## Sampling Rules
 

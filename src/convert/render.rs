@@ -90,25 +90,19 @@ pub(super) fn source_margin(resampling: Resampling, mapping: &TileMapping) -> (f
         // The 1.0 covers the half pixel the footprint's edge pixels extend beyond it and
         // the minimum half-extent of 0.5.
         Resampling::Average => {
-            let n = mapping.cells();
             let (mut col_x, mut col_y, mut row_x, mut row_y) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-            for j in 0..=n {
-                for i in 0..=n {
-                    let p = mapping.point(i, j);
-                    if i < n {
-                        let q = mapping.point(i + 1, j);
-                        col_x = col_x.max((q.x - p.x).abs());
-                        col_y = col_y.max((q.y - p.y).abs());
-                    }
-                    if j < n {
-                        let q = mapping.point(i, j + 1);
-                        row_x = row_x.max((q.x - p.x).abs());
-                        row_y = row_y.max((q.y - p.y).abs());
-                    }
+            for [ul, ur, ll, lr] in mapping.usable_cells() {
+                for (p, q) in [(ul, ur), (ll, lr)] {
+                    col_x = col_x.max((q.x - p.x).abs());
+                    col_y = col_y.max((q.y - p.y).abs());
+                }
+                for (p, q) in [(ul, ll), (ur, lr)] {
+                    row_x = row_x.max((q.x - p.x).abs());
+                    row_y = row_y.max((q.y - p.y).abs());
                 }
             }
-            // One output pixel is n / denom of a cell edge.
-            let half_step = 0.5 * n as f64 / pixel_step_denom();
+            // One output pixel is cells / denom of a cell edge.
+            let half_step = 0.5 * mapping.cells() as f64 / pixel_step_denom();
             (
                 1.0 + (col_x + row_x) * half_step,
                 1.0 + (col_y + row_y) * half_step,
@@ -189,6 +183,10 @@ fn refill_row_cursors(
     }
 }
 
+/// Position for grid cells that have no source position. All samplers yield no sample
+/// there because it is beside any raster.
+const OUTSIDE_RASTER: f64 = -1e9;
+
 /// Cursor positioned exactly at output pixel `i` of the row at UV `v`, with the
 /// per-pixel steps for the grid cell containing that pixel.
 fn seed_cursor(
@@ -202,20 +200,33 @@ fn seed_cursor(
     let u = i as f64 / denom;
     let cu = mapping.cell_index(u);
     let cv = mapping.cell_index(v);
-    let (left, right) = mapping.row_segment(v, cu);
-    let lu = u * n - cu as f64;
     // First pixel index whose u lies in the next cell; the last cell runs to the row end.
     let next_switch = if cu + 1 == mapping.cells() {
         TILE_SIZE
     } else {
         (((cu + 1) as f64 * denom / n).ceil() as usize).max(i + 1)
     };
+    if !mapping.is_usable(cu, cv) {
+        return RowSampleCursor {
+            source_idx,
+            x: OUTSIDE_RASTER,
+            y: OUTSIDE_RASTER,
+            dx: 0.0,
+            dy: 0.0,
+            row_dx: 0.0,
+            row_dy: 0.0,
+            row_ddx: 0.0,
+            row_ddy: 0.0,
+            next_switch,
+        };
+    }
+    let (left, right) = mapping.row_segment(v, cu);
+    let lu = u * n - cu as f64;
     // One output pixel advances u (or v) by 1/denom, i.e. n/denom of the cell width.
     let step = n / denom;
     // The cell is bilinear, so the per-row step is the cell's left edge vector at lu = 0 and
     // its right edge vector at lu = 1: constant down the cell, linear along the row.
-    let (ul, ur) = (mapping.point(cu, cv), mapping.point(cu + 1, cv));
-    let (ll, lr) = (mapping.point(cu, cv + 1), mapping.point(cu + 1, cv + 1));
+    let [ul, ur, ll, lr] = mapping.corners(cu, cv);
     let (left_row_x, left_row_y) = ((ll.x - ul.x) * step, (ll.y - ul.y) * step);
     let (right_row_x, right_row_y) = ((lr.x - ur.x) * step, (lr.y - ur.y) * step);
     RowSampleCursor {
@@ -549,6 +560,51 @@ mod tests {
                         c.row_dx,
                         c.row_dy,
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unusable_cells_are_transparent() {
+        // One output pixel per source pixel. The upper-left quarter can't be projected.
+        let mapping = TileMapping::refine(0.125, TILE_SIZE, |u, v| {
+            if u < 0.5 && v < 0.5 {
+                return Err("out of projection domain".into());
+            }
+            Ok(Pt {
+                x: 511.0 * u - 254.0,
+                y: 511.0 * v - 254.0,
+            })
+        })
+        .unwrap();
+        let (margin_x, margin_y) = source_margin(Resampling::Average, &mapping);
+        assert!((margin_x - 1.5).abs() < 1e-9 && (margin_y - 1.5).abs() < 1e-9);
+
+        let selected = vec![(0usize, mapping)];
+        for resampling in [
+            Resampling::Nearest,
+            Resampling::Bilinear,
+            Resampling::Average,
+        ] {
+            let (mut samplers, chunk_map) = test_source();
+            let mut out = Vec::new();
+            render_tile_chunked(
+                &mut samplers,
+                &selected,
+                resampling,
+                None,
+                &chunk_map,
+                &mut out,
+            )
+            .unwrap();
+            for (idx, px) in out.as_chunks::<4>().0.iter().enumerate() {
+                let (i, j) = (idx % TILE_SIZE, idx / TILE_SIZE);
+                // Without the unusable quarter, which ends at 255, the 5x4 px raster would
+                // cover this range.
+                if (254..=258).contains(&i) && (254..=257).contains(&j) {
+                    let expected = if i <= 255 && j <= 255 { 0 } else { 255 };
+                    assert_eq!(px[3], expected, "{resampling:?} at ({i}, {j})");
                 }
             }
         }

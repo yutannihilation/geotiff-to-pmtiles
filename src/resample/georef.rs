@@ -60,6 +60,8 @@ fn source_corners_merc_from_dims(
 /// and mapped to raster pixels with the inverse georeferencing transform.
 /// [`TileMapping::refine`] evaluates this exact mapping at as many control
 /// points as needed to keep the interpolation error within `max_error_out_px`.
+///
+/// Parts of the tile that the source CRS can't represent are left out.
 pub(crate) fn tile_mapping_in_georef_raster(
     georef: &Georef,
     bounds: &TileBounds,
@@ -69,12 +71,35 @@ pub(crate) fn tile_mapping_in_georef_raster(
     let ul = bounds.ul;
     let width = bounds.ur.x - bounds.ul.x;
     let height = bounds.ll.y - bounds.ul.y;
-    TileMapping::refine(max_error_out_px, TILE_SIZE, |u, v| {
+    let mut mapping = TileMapping::refine(max_error_out_px, TILE_SIZE, |u, v| {
         let merc_x = ul.x + width * u;
         let merc_y = ul.y + height * v;
         let (sx, sy) = georef.source_crs.web_mercator_to_crs(merc_x, merc_y)?;
         Ok(inverse.apply(Pt { x: sx, y: sy }))
-    })
+    })?;
+
+    // Far from the area of the CRS, a cell can get a position on the raster by mistake:
+    // it may straddle the meridian where the projection is cut open, or the projection
+    // may return the same coordinates for two places. Such a cell doesn't come back to
+    // where it was. Coarser grids don't need the check: a cut can't meet the error target,
+    // nor can a tile large enough to contain both of such places.
+    if mapping.cells() == TileMapping::MAX_CELLS {
+        let half_cell = 0.5 / mapping.cells() as f64;
+        mapping.retain_cells(|u, v, p| {
+            let p = georef.forward.apply(p);
+            georef
+                .source_crs
+                .to_web_mercator(p.x, p.y)
+                .is_ok_and(|(merc_x, merc_y)| {
+                    let (u2, v2) = ((merc_x - ul.x) / width, (merc_y - ul.y) / height);
+                    (u2 - u).abs() <= half_cell && (v2 - v).abs() <= half_cell
+                })
+        });
+        if !mapping.has_usable_cell() {
+            return Err("tile is outside of the area of the source CRS".into());
+        }
+    }
+    Ok(mapping)
 }
 
 /// Open a TIFF once and extract dimensions, georeferencing, and GDAL_NODATA.
@@ -387,6 +412,102 @@ mod tests {
         let bounds = helsinki_tile(16);
         let mapping = tile_mapping_in_georef_raster(&georef, &bounds, 0.125).unwrap();
         assert_eq!(mapping.cells(), 1);
+        let err = dense_error_out_px(&georef, &bounds, &mapping);
+        assert!(err <= 0.125, "error {err} output px");
+    }
+
+    /// 100x100 px raster of 10 km centered on `lon`/`lat`.
+    fn georef_10km(crs: &str, lon: f64, lat: f64) -> Georef {
+        let source_crs = Crs::parse(crs).unwrap();
+        let (mx, my) = Crs::parse("EPSG:4326")
+            .unwrap()
+            .to_web_mercator(lon, lat)
+            .unwrap();
+        let (x, y) = source_crs.web_mercator_to_crs(mx, my).unwrap();
+        Georef {
+            source_crs,
+            forward: GeoTransform::TiePointAndPixelScale {
+                raster_x: 50.0,
+                raster_y: 50.0,
+                model_x: x,
+                model_y: y,
+                scale_x: 100.0,
+                scale_y: 100.0,
+            },
+            raster_offset: 0.0,
+        }
+    }
+
+    #[test]
+    fn low_zoom_tiles_are_mapped_only_where_the_raster_is() {
+        for (crs, lon, lat) in [
+            // Can't project all points of the tile
+            ("EPSG:32654", 141.1, 36.1),
+            ("EPSG:27700", -2.1, 53.1),
+            // Returns the same coordinates for the antipode
+            ("EPSG:2056", 7.5, 46.8),
+            // Cut open at 30°W, where a cell spans the whole raster
+            ("EPSG:3832", 150.1, 10.1),
+        ] {
+            let georef = georef_10km(crs, lon, lat);
+            let (mx, my) = Crs::parse("EPSG:4326")
+                .unwrap()
+                .to_web_mercator(lon, lat)
+                .unwrap();
+            for z in 0..=3 {
+                let (tx, ty) = webmerc_to_tile(mx, my, z);
+                let bounds = tile_bounds_webmerc(z, tx, ty);
+                let mapping = tile_mapping_in_georef_raster(&georef, &bounds, 0.125)
+                    .unwrap_or_else(|e| panic!("{crs} z{z}: {e}"));
+
+                // The center of the raster is where it should be.
+                let u = (mx - bounds.ul.x) / (bounds.ur.x - bounds.ul.x);
+                let v = (my - bounds.ul.y) / (bounds.ll.y - bounds.ul.y);
+                let (ci, cj) = (mapping.cell_index(u), mapping.cell_index(v));
+                assert!(mapping.is_usable(ci, cj), "{crs} z{z}");
+                let p = mapping.eval(u, v);
+                let out_px = (bounds.ur.x - bounds.ul.x) / 512.0 / 100.0 * lat.to_radians().cos();
+                let err = (p.x - 50.0).hypot(p.y - 50.0) / out_px;
+                assert!(err <= 0.125, "{crs} z{z}: error {err} output px");
+
+                // No cell far from there touches the raster.
+                let n = mapping.cells();
+                for j in 0..n {
+                    for i in 0..n {
+                        if !mapping.is_usable(i, j) || i.abs_diff(ci) <= 1 && j.abs_diff(cj) <= 1 {
+                            continue;
+                        }
+                        let c = mapping.corners(i, j);
+                        let touches = |f: fn(&Pt) -> f64| {
+                            c.iter().any(|p| f(p) <= 100.0) && c.iter().any(|p| f(p) >= 0.0)
+                        };
+                        assert!(
+                            !(touches(|p| p.x) && touches(|p| p.y)),
+                            "{crs} z{z}: cell ({i}, {j}) of {n} touches the raster"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn world_tile_of_global_raster_meets_error_target() {
+        let georef = Georef {
+            forward: GeoTransform::TiePointAndPixelScale {
+                raster_x: 0.0,
+                raster_y: 0.0,
+                model_x: -180.0,
+                model_y: 90.0,
+                scale_x: 0.1,
+                scale_y: 0.1,
+            },
+            ..wgs84_georef()
+        };
+        let bounds = tile_bounds_webmerc(0, 0, 0);
+        let mapping = tile_mapping_in_georef_raster(&georef, &bounds, 0.125).unwrap();
+        let n = mapping.cells();
+        assert_eq!(mapping.usable_cells().count(), n * n);
         let err = dense_error_out_px(&georef, &bounds, &mapping);
         assert!(err <= 0.125, "error {err} output px");
     }

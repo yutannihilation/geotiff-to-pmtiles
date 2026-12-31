@@ -20,6 +20,8 @@
 ### Bug fixes
 
 - Reprojection accuracy: the tile → source pixel mapping is now an adaptively refined bilinear grid instead of a 4-corner interpolation. Corner-only mapping was off by about 1 output pixel at z8, 4 px at z6 and 15–25 px at z4; the error is now kept at about 0.125 output pixels. Tiles at fine zoom levels are unchanged.
+- Tiles at low zoom levels are no longer missing for sources in a projected CRS (e.g. z0 and z1 for UTM). Only the parts of a tile that the CRS can't represent are left out. ([#50](https://github.com/yutannihilation/geotiff-to-pmtiles/issues/50))
+- Sources in some projected CRSs (e.g. EPSG:2056, EPSG:3832) no longer appear a second time on the other side of the world at z0.
 - GeoTIFFs with a custom projection (without an EPSG code) are now a clear error. Previously, projected coordinates were treated as degrees.
 - GeoTIFFs with YCbCr color (mostly JPEG-compressed) are now converted with correct colors. Previously, Y, Cb and Cr were treated as R, G and B. Uncommon kinds of YCbCr that cannot be converted are an error.
 
