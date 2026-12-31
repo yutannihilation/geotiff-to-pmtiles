@@ -123,9 +123,20 @@ impl Crs {
     fn new(name: String, proj_string: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let proj = Proj::from_proj_string(proj_string)
             .map_err(|e| format!("CRS `{name}` is not supported: {e}"))?;
-        if proj.projname() == "eqc" && !is_on_sphere(proj_string)? {
+        // proj4rs uses a sphere of the semi-major axis for these, but PROJ does not
+        let workaround = match proj.projname() {
+            "eqc" => Some(
+                "Reproject the file to another CRS first, e.g. with `gdalwarp -t_srs EPSG:3857` (requires PROJ 9.8 or later)",
+            ),
+            "mill" => Some("If the datum is equivalent to WGS 84, add `+R_A +nadgrids=@null`"),
+            _ => None,
+        };
+        if let Some(workaround) = workaround
+            && !is_on_sphere(proj_string)?
+        {
             return Err(format!(
-                "CRS `{name}` is not supported: Equidistant Cylindrical (+proj=eqc) can be converted only on a sphere, not on an ellipsoid. Reproject the file to another CRS first, e.g. with `gdalwarp -t_srs EPSG:3857` (requires PROJ 9.8 or later)"
+                "CRS `{name}` is not supported: +proj={} can be converted only on a sphere, not on an ellipsoid. {workaround}",
+                proj.projname()
             )
             .into());
         }
@@ -410,6 +421,22 @@ mod tests {
                 1000000.0,
                 8399399.002422,
             ),
+            // Miller Cylindrical on the authalic sphere (ESRI:54003)
+            (
+                "+proj=mill +R_A +datum=WGS84",
+                1000000.0,
+                6079000.0,
+                1001119.103890,
+                6450298.652156,
+            ),
+            // The workaround in the error message has to work with +towgs84, too
+            (
+                "+proj=mill +ellps=WGS84 +towgs84=0,0,0 +R_A +nadgrids=@null",
+                1000000.0,
+                6079000.0,
+                1001119.103890,
+                6450298.652156,
+            ),
             // Datum shift given by the user (Tokyo)
             (
                 "+proj=longlat +ellps=bessel +towgs84=-146.414,507.337,680.507",
@@ -496,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_equidistant_cylindrical_on_ellipsoid() {
+    fn rejects_sphere_only_projections_on_ellipsoid() {
         for def in [
             "EPSG:4087",
             "+proj=eqc +datum=WGS84",
@@ -504,6 +531,7 @@ mod tests {
             "+proj=eqc +a=6378137 +b=6356752.314245 +towgs84=0,0,0",
             // The ellipsoid defaults to WGS 84
             "+proj=eqc +nadgrids=@null",
+            "+proj=mill +datum=WGS84",
         ] {
             let e = parse_error(def);
             assert!(e.contains("only on a sphere"), "{def}: {e}");
