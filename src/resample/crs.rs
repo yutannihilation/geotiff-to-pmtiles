@@ -395,6 +395,21 @@ mod tests {
                 260098.620600,
                 6249506.386146,
             ),
+            // Equidistant Cylindrical on a sphere
+            (
+                "+proj=eqc +R=6378137 +nadgrids=@null",
+                1000000.0,
+                6679000.0,
+                1000000.0,
+                8399399.002422,
+            ),
+            (
+                "+proj=eqc +a=6378137 +b=6378137 +nadgrids=@null",
+                1000000.0,
+                6679000.0,
+                1000000.0,
+                8399399.002422,
+            ),
             // Datum shift given by the user (Tokyo)
             (
                 "+proj=longlat +ellps=bessel +towgs84=-146.414,507.337,680.507",
@@ -492,17 +507,6 @@ mod tests {
         ] {
             let e = parse_error(def);
             assert!(e.contains("only on a sphere"), "{def}: {e}");
-        }
-
-        for def in [
-            "+proj=eqc +R=6378137 +nadgrids=@null",
-            "+proj=eqc +a=6378137 +b=6378137 +nadgrids=@null",
-        ] {
-            let crs = Crs::parse(def).unwrap();
-            let y = EARTH_RADIUS * 60f64.to_radians();
-            let (_, my) = crs.to_web_mercator(0.0, y).unwrap();
-            let (_, lat) = web_mercator_to_lonlat(0.0, my);
-            assert!((lat - 60.0).abs() < 1e-9, "{def}: got {lat}");
         }
     }
 
