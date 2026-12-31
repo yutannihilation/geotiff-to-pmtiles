@@ -11,6 +11,7 @@
   - Some national datums (e.g. Tokyo Datum, OSGB36, CH1903+, Amersfoort) use a built-in approximate shift, and a note with its accuracy is printed. For datums that differ from WGS 84 by less than 2 m, such as NAD83(CSRS), the difference is ignored.
   - `--src-crs` accepts only EPSG codes and PROJ strings. WKT and CRS names are no longer supported.
   - Some deprecated EPSG codes, and geographic CRSs in grads (e.g. EPSG:4807), are no longer supported.
+  - Equidistant Cylindrical on an ellipsoid (EPSG:4087, or `+proj=eqc` in a PROJ string) is an error, because `proj4rs` supports it only on a sphere and would misplace the image by up to about 25 km.
 - `--src-crs` now overrides the CRS of the input files. Previously, it was ignored if a file had one.
 
 ### New features

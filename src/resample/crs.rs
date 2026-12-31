@@ -123,6 +123,12 @@ impl Crs {
     fn new(name: String, proj_string: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let proj = Proj::from_proj_string(proj_string)
             .map_err(|e| format!("CRS `{name}` is not supported: {e}"))?;
+        if proj.projname() == "eqc" && !is_on_sphere(proj_string)? {
+            return Err(format!(
+                "CRS `{name}` is not supported: Equidistant Cylindrical (+proj=eqc) can be converted only on a sphere, not on an ellipsoid. Reproject the file to another CRS first, e.g. with `gdalwarp -t_srs EPSG:3857` (requires PROJ 9.8 or later)"
+            )
+            .into());
+        }
         let null_grid = proj_string
             .split_whitespace()
             .any(|param| param == "+nadgrids=@null");
@@ -283,6 +289,17 @@ fn datum_name(datum: &Datum) -> &str {
         Datum::ReferenceFrame(frame) => &frame.name,
         Datum::Ensemble(ensemble) => &ensemble.name,
     }
+}
+
+/// Whether the ellipsoid of a PROJ string is a sphere.
+///
+/// This cannot be asked of the `Proj` itself, because proj4rs replaces the ellipsoid
+/// with a sphere for the projections that it implements only on a sphere.
+fn is_on_sphere(proj_string: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    // The first one wins if a parameter is repeated
+    let longlat = Proj::from_proj_string(&format!("+proj=longlat {proj_string}"))?;
+    let (major, minor) = longlat.ellipse_parameters();
+    Ok(major == minor)
 }
 
 /// Whether a PROJ string says how its datum relates to WGS 84.
@@ -460,6 +477,32 @@ mod tests {
         // Unknown code, vertical CRS, geocentric CRS, coordinates in grads
         for def in ["EPSG:1", "EPSG:5773", "EPSG:4978", "EPSG:4807"] {
             parse_error(def);
+        }
+    }
+
+    #[test]
+    fn rejects_equidistant_cylindrical_on_ellipsoid() {
+        for def in [
+            "EPSG:4087",
+            "+proj=eqc +datum=WGS84",
+            "+proj=eqc +ellps=GRS80 +towgs84=0,0,0",
+            "+proj=eqc +a=6378137 +b=6356752.314245 +towgs84=0,0,0",
+            // The ellipsoid defaults to WGS 84
+            "+proj=eqc +nadgrids=@null",
+        ] {
+            let e = parse_error(def);
+            assert!(e.contains("only on a sphere"), "{def}: {e}");
+        }
+
+        for def in [
+            "+proj=eqc +R=6378137 +nadgrids=@null",
+            "+proj=eqc +a=6378137 +b=6378137 +nadgrids=@null",
+        ] {
+            let crs = Crs::parse(def).unwrap();
+            let y = EARTH_RADIUS * 60f64.to_radians();
+            let (_, my) = crs.to_web_mercator(0.0, y).unwrap();
+            let (_, lat) = web_mercator_to_lonlat(0.0, my);
+            assert!((lat - 60.0).abs() < 1e-9, "{def}: got {lat}");
         }
     }
 
