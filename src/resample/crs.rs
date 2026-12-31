@@ -422,7 +422,6 @@ mod tests {
                 (mx - merc_x).hypot(my - merc_y) < 0.1,
                 "{def}: got ({mx}, {my})"
             );
-            assert!(crs.approximate_shift_note().unwrap().contains("Bonaire"));
         }
     }
 
@@ -474,6 +473,7 @@ mod tests {
     fn notes_only_approximate_shifts() {
         let note = |def| Crs::parse(def).unwrap().approximate_shift_note();
         assert!(note("EPSG:30169").unwrap().contains("Tokyo"));
+        assert!(note("EPSG:10758").unwrap().contains("Bonaire"));
         assert!(note("EPSG:6677").is_none());
         assert!(note("+proj=longlat +ellps=bessel +towgs84=-146,507,680").is_none());
     }
