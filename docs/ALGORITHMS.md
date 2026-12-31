@@ -36,7 +36,7 @@ is about 1 output pixel at z8, 4 px at z6 and 15–25 px at z4 (any non-equatori
 location, geographic or projected source CRS alike), shrinking 4x per zoom level.
 
 Each tile therefore gets a `TileMapping`: a `cells x cells` grid whose corners
-hold the exact source pixel position (PROJ + inverse geotransform) and inside
+hold the exact source pixel position (reprojection + inverse geotransform) and inside
 which positions are bilinearly interpolated.
 
 - Refinement starts from the 4 corners (`cells = 1`).
@@ -47,13 +47,13 @@ which positions are bilinearly interpolated.
   The edge scale is a tile-wide average, so where the local scale is smaller
   (e.g. the high-latitude side of a coarse tile) the true error can exceed the
   target by roughly 15%; this is accepted for simplicity.
-- Fine zoom levels typically stay at `cells = 1` (9 PROJ calls per tile and
+- Fine zoom levels typically stay at `cells = 1` (9 reprojections per tile and
   source); coarse levels use 16–32 cells, up to the cap of 64 (a warning is
   printed when the cap is hit without meeting the target).
 - Rendering steps each row additively inside a cell and re-seeds the cursor at
   cell boundaries; overall throughput is within a few percent of the old
   corner-only mapping.
-- If a source cannot be mapped for a tile (PROJ error, collapsed tile), the
+- If a source cannot be mapped for a tile (reprojection error, collapsed tile), the
   source is skipped for that tile and a warning is printed.
 - The chunk bounding box for prefetching is taken over all control points.
 

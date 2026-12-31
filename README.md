@@ -26,7 +26,7 @@ Arguments:
 
 Options:
   -o, --output <OUTPUT>          Output PMTiles path [default: out.pmtiles]
-      --src-crs <SRC_CRS>        Source CRS when GeoKeyDirectoryTag is missing (e.g. "EPSG:4326")
+      --src-crs <SRC_CRS>        Source CRS as an EPSG code (e.g. "EPSG:4326") or a PROJ string. Overrides the CRS of the input files
       --nodata <NODATA>          NoData value, e.g. "0" or "255,255,255"
       --min-zoom <MIN_ZOOM>      Minimum zoom level. If omitted, it is auto-determined
       --max-zoom <MAX_ZOOM>      Maximum zoom level. If omitted, defaults to min_zoom + 3
@@ -74,7 +74,8 @@ All tiles are 512×512 pixels. When using the tiles in a map viewer, set `tileSi
 
 ## Notes
 - If GeoTIFF georeferencing tags are missing, the tool falls back to adjacent world files (`.tfw`, `.TFW`, `.tifw`, `.TIFW`) when available.
-- `--src-crs` is required when CRS metadata is missing.
+- `--src-crs` is required when CRS metadata is missing. It accepts an EPSG code or a PROJ string, and overrides the CRS of the input files if they have one.
+- CRSs whose datum is not equivalent to WGS 84 (within 2 m), such as Tokyo Datum, NAD27, or OSGB36, are rejected because the datum shift is unknown. Specify the shift with a PROJ string, e.g. `--src-crs "+proj=longlat +ellps=bessel +towgs84=-146.414,507.337,680.507"`.
 - `--nodata` supports values like `0` or `255,255,255` and maps nodata output to alpha `0`.
 - Resampling methods:
   - `nearest`: chooses nearest valid sample.

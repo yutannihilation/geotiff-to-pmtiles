@@ -11,7 +11,7 @@ pub struct Cli {
     /// Output PMTiles path.
     #[arg(short, long, default_value = "out.pmtiles")]
     pub output: std::path::PathBuf,
-    /// Source CRS when GeoKeyDirectoryTag is missing (e.g. "EPSG:4326").
+    /// Source CRS as an EPSG code (e.g. "EPSG:4326") or a PROJ string. Overrides the CRS of the input files.
     #[arg(long)]
     pub src_crs: Option<String>,
     /// NoData value, e.g. "0" or "255,255,255".

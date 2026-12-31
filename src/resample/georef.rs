@@ -1,8 +1,7 @@
-use proj_lite::Proj;
 use tiff::decoder::Decoder;
 use tiff::tags::Tag;
 
-use super::{GeoTransform, Georef, Pt, TILE_SIZE, TileBounds, TileMapping};
+use super::{Crs, GeoTransform, Georef, Pt, TILE_SIZE, TileBounds, TileMapping};
 
 // Well-known TIFF/GeoTIFF tag IDs not defined in the `tiff` crate.
 pub(crate) const TAG_PLANAR_CONFIGURATION: Tag = Tag::Unknown(284);
@@ -46,18 +45,12 @@ fn source_corners_merc_from_dims(
     ];
     let corners_src = corners_px.map(|p| georef.forward.apply(p));
     // Reproject source CRS -> Web Mercator so tile covering math is done in one common space.
-    let to_merc = Proj::new_known_crs(&georef.source_crs, "EPSG:3857")?;
     let mut out = [Pt { x: 0.0, y: 0.0 }; 4];
     for (i, p) in corners_src.iter().enumerate() {
-        let (x, y) = to_merc.transform2((p.x, p.y))?;
+        let (x, y) = georef.source_crs.to_web_mercator(p.x, p.y)?;
         out[i] = Pt { x, y };
     }
     Ok(out)
-}
-
-/// Web Mercator → source CRS transform used by [`tile_mapping_in_georef_raster`].
-pub(crate) fn inverse_projection(georef: &Georef) -> Result<Proj, Box<dyn std::error::Error>> {
-    Ok(Proj::new_known_crs("EPSG:3857", &georef.source_crs)?)
 }
 
 /// Build the tile → source raster mapping for one output tile.
@@ -67,12 +60,8 @@ pub(crate) fn inverse_projection(georef: &Georef) -> Result<Proj, Box<dyn std::e
 /// and mapped to raster pixels with the inverse georeferencing transform.
 /// [`TileMapping::refine`] evaluates this exact mapping at as many control
 /// points as needed to keep the interpolation error within `max_error_out_px`.
-///
-/// `from_merc` must be the `EPSG:3857` → `georef.source_crs` transform (see
-/// [`inverse_projection`]); it is passed in so callers can reuse it across tiles.
 pub(crate) fn tile_mapping_in_georef_raster(
     georef: &Georef,
-    from_merc: &Proj,
     bounds: &TileBounds,
     max_error_out_px: f64,
 ) -> Result<TileMapping, Box<dyn std::error::Error>> {
@@ -83,7 +72,7 @@ pub(crate) fn tile_mapping_in_georef_raster(
     TileMapping::refine(max_error_out_px, TILE_SIZE, |u, v| {
         let merc_x = ul.x + width * u;
         let merc_y = ul.y + height * v;
-        let (sx, sy) = from_merc.transform2((merc_x, merc_y))?;
+        let (sx, sy) = georef.source_crs.web_mercator_to_crs(merc_x, merc_y)?;
         Ok(inverse.apply(Pt { x: sx, y: sy }))
     })
 }
@@ -91,7 +80,7 @@ pub(crate) fn tile_mapping_in_georef_raster(
 /// Open a TIFF once and extract dimensions, georeferencing, and GDAL_NODATA.
 pub(crate) fn read_source_metadata(
     path: std::path::PathBuf,
-    src_crs: Option<&str>,
+    src_crs: Option<&Crs>,
 ) -> Result<super::SourceMetadata, Box<dyn std::error::Error>> {
     let file = std::fs::File::open(&path)?;
     let mut decoder = Decoder::new(std::io::BufReader::new(file))?;
@@ -113,7 +102,7 @@ pub(crate) fn read_source_metadata(
 
 fn read_georef_from_decoder<R: std::io::Read + std::io::Seek>(
     decoder: &mut Decoder<R>,
-    src_crs: Option<&str>,
+    src_crs: Option<&Crs>,
     path: &std::path::Path,
 ) -> Result<Georef, Box<dyn std::error::Error>> {
     let geokey_directory: Option<Vec<u16>> = decoder
@@ -121,16 +110,30 @@ fn read_georef_from_decoder<R: std::io::Read + std::io::Seek>(
         .ok()
         .map(|v| v.iter().map(|&x| x as u16).collect());
 
-    let (source_crs, raster_type) = if let Some(geokey_directory) = geokey_directory.as_deref() {
-        (
-            format!("EPSG:{}", source_epsg_from_geokeys(geokey_directory)?),
-            geokey_short(geokey_directory, 1025),
-        )
-    } else {
-        let src_crs = src_crs.ok_or(
-            "GeoKeyDirectoryTag is missing. Provide --src-crs (e.g. --src-crs EPSG:4326).",
-        )?;
-        (src_crs.to_string(), None)
+    let raster_type = geokey_directory
+        .as_deref()
+        .and_then(|data| geokey_short(data, 1025));
+    let embedded_epsg = geokey_directory.as_deref().map(source_epsg_from_geokeys);
+
+    let source_crs = match (src_crs, embedded_epsg) {
+        (Some(src_crs), embedded_epsg) => {
+            if let Some(Ok(code)) = embedded_epsg
+                && src_crs.name() != format!("EPSG:{code}")
+            {
+                eprintln!(
+                    "warning: {}: --src-crs overrides the CRS of the file (EPSG:{code})",
+                    path.display()
+                );
+            }
+            src_crs.clone()
+        }
+        (None, Some(code)) => Crs::from_epsg(code?.into())?,
+        (None, None) => {
+            return Err(
+                "GeoKeyDirectoryTag is missing. Provide --src-crs (e.g. --src-crs EPSG:4326)."
+                    .into(),
+            );
+        }
     };
 
     let mut used_tfw = false;
@@ -262,7 +265,10 @@ fn source_epsg_from_geokeys(data: &[u16]) -> Result<u16, Box<dyn std::error::Err
         return Ok(code);
     }
 
-    Err("could not infer source EPSG from GeoKeyDirectoryTag".into())
+    Err(
+        "could not infer source EPSG from GeoKeyDirectoryTag. Provide --src-crs (e.g. --src-crs EPSG:4326)."
+            .into(),
+    )
 }
 
 fn geokey_short(data: &[u16], target_key: u16) -> Option<u16> {
@@ -292,7 +298,7 @@ mod tests {
 
     fn wgs84_georef() -> Georef {
         Georef {
-            source_crs: "EPSG:4326".to_string(),
+            source_crs: Crs::parse("EPSG:4326").unwrap(),
             forward: GeoTransform::TiePointAndPixelScale {
                 raster_x: 0.0,
                 raster_y: 0.0,
@@ -307,7 +313,6 @@ mod tests {
 
     /// Max interpolation error of `mapping` in output pixels over a dense sample.
     fn dense_error_out_px(georef: &Georef, bounds: &TileBounds, mapping: &TileMapping) -> f64 {
-        let from_merc = inverse_projection(georef).unwrap();
         let inverse = georef.forward.invert().unwrap();
         let ul = mapping.point(0, 0);
         let ur = mapping.point(mapping.cells(), 0);
@@ -322,7 +327,7 @@ mod tests {
                 let (u, v) = (i as f64 / 128.0, j as f64 / 128.0);
                 let mx = bounds.ul.x + (bounds.ur.x - bounds.ul.x) * u;
                 let my = bounds.ul.y + (bounds.ll.y - bounds.ul.y) * v;
-                let (sx, sy) = from_merc.transform2((mx, my)).unwrap();
+                let (sx, sy) = georef.source_crs.web_mercator_to_crs(mx, my).unwrap();
                 let exact = inverse.apply(Pt { x: sx, y: sy });
                 let approx = mapping.eval(u, v);
                 worst = worst.max((exact.x - approx.x).hypot(exact.y - approx.y) / scale);
@@ -332,8 +337,8 @@ mod tests {
     }
 
     fn helsinki_tile(z: u8) -> TileBounds {
-        let to_merc = Proj::new_known_crs("EPSG:4326", "EPSG:3857").unwrap();
-        let (mx, my) = to_merc.transform2((24.9, 60.2)).unwrap();
+        let wgs84 = Crs::parse("EPSG:4326").unwrap();
+        let (mx, my) = wgs84.to_web_mercator(24.9, 60.2).unwrap();
         let (x, y) = webmerc_to_tile(mx, my, z);
         tile_bounds_webmerc(z, x, y)
     }
@@ -342,8 +347,7 @@ mod tests {
     fn coarse_tile_is_refined_and_meets_error_target() {
         let georef = wgs84_georef();
         let bounds = helsinki_tile(4);
-        let from_merc = inverse_projection(&georef).unwrap();
-        let mapping = tile_mapping_in_georef_raster(&georef, &from_merc, &bounds, 0.125).unwrap();
+        let mapping = tile_mapping_in_georef_raster(&georef, &bounds, 0.125).unwrap();
         // Corner-only mapping is off by ~22 output px here; 16 cells bring it under 0.125.
         assert!(mapping.cells() >= 16, "cells = {}", mapping.cells());
         let err = dense_error_out_px(&georef, &bounds, &mapping);
@@ -354,8 +358,7 @@ mod tests {
     fn fine_tile_keeps_corner_only_mapping() {
         let georef = wgs84_georef();
         let bounds = helsinki_tile(16);
-        let from_merc = inverse_projection(&georef).unwrap();
-        let mapping = tile_mapping_in_georef_raster(&georef, &from_merc, &bounds, 0.125).unwrap();
+        let mapping = tile_mapping_in_georef_raster(&georef, &bounds, 0.125).unwrap();
         assert_eq!(mapping.cells(), 1);
         let err = dense_error_out_px(&georef, &bounds, &mapping);
         assert!(err <= 0.125, "error {err} output px");

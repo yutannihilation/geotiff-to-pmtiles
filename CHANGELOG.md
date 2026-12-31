@@ -6,6 +6,11 @@
 ### Breaking changes
 
 - The default resampling method is now `average` instead of `bilinear`. Tiles at zoom levels where the source is downsampled change; tiles where it is upsampled do not, except on the seam between adjacent inputs. Pass `--resampling bilinear` to get the previous output.
+- PROJ is replaced with `epsg-utils` and `proj4rs`.
+  - Inputs whose datum shift to WGS 84 is unknown are now an error. This affects datums that differ from WGS 84 by 2 m or more, such as Tokyo Datum, NAD27, and OSGB36. Specify the shift with `--src-crs`, e.g. `--src-crs "+proj=longlat +ellps=bessel +towgs84=-146.414,507.337,680.507"`. For datums that differ by less than 2 m, such as NAD83(CSRS), the difference is ignored.
+  - `--src-crs` accepts only EPSG codes and PROJ strings. WKT and CRS names are no longer supported.
+  - Some deprecated EPSG codes are no longer supported.
+- `--src-crs` now overrides the CRS of the input files. Previously, it was ignored if a file had one.
 
 ### New features
 

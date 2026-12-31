@@ -9,15 +9,14 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 
 use pmtiles::{Compression, PmTilesWriter, TileCoord, TileId, TileType};
-use proj_lite::Proj;
 use rayon::prelude::*;
 use tiff::decoder::Decoder;
 
 use crate::cli::{PngCompression, Resampling, TileFormat};
 use crate::resample::{
     Georef, MAX_REPROJECTION_ERROR_PX, NoDataSpec, SourceMetadata, TAG_PLANAR_CONFIGURATION,
-    TILE_SIZE, TileMapping, inverse_projection, parse_nodata, source_corners_merc_georef,
-    tile_bounds_webmerc, tile_mapping_in_georef_raster, webmerc_to_tile, zoom_for_tile_size,
+    TILE_SIZE, TileMapping, parse_nodata, source_corners_merc_georef, tile_bounds_webmerc,
+    tile_mapping_in_georef_raster, web_mercator_to_lonlat, webmerc_to_tile, zoom_for_tile_size,
 };
 
 use self::cache::{ChunkData, ChunkKey};
@@ -93,20 +92,10 @@ fn tile_locality_key(z: u8, x: u32, y: u32, max_zoom: u8) -> u64 {
 }
 
 /// Compute which TIFF chunks a tile needs from each source.
-/// One `EPSG:3857` → source CRS transform per source, for reuse across tiles.
-/// `Proj` is not `Send`, so each worker thread builds its own set.
-fn make_inverse_projections(source_specs: &[SourceSpec]) -> Result<Vec<Proj>, String> {
-    source_specs
-        .iter()
-        .map(|spec| inverse_projection(&spec.georef).map_err(|e| e.to_string()))
-        .collect()
-}
-
 fn compute_chunk_requirements(
     tile: (u8, u32, u32),
     source_specs: &[SourceSpec],
     source_bounds: &[(f64, f64, f64, f64)],
-    inverse_projs: &[Proj],
     resampling: Resampling,
 ) -> (HashSet<ChunkKey>, Vec<(usize, TileMapping)>) {
     let (z, x, y) = tile;
@@ -130,18 +119,14 @@ fn compute_chunk_requirements(
             continue;
         }
 
-        let mapping = match tile_mapping_in_georef_raster(
-            &spec.georef,
-            &inverse_projs[source_idx],
-            &bounds,
-            MAX_REPROJECTION_ERROR_PX,
-        ) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("warning: z={z} x={x} y={y}: skipping source {source_idx}: {e}");
-                continue;
-            }
-        };
+        let mapping =
+            match tile_mapping_in_georef_raster(&spec.georef, &bounds, MAX_REPROJECTION_ERROR_PX) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("warning: z={z} x={x} y={y}: skipping source {source_idx}: {e}");
+                    continue;
+                }
+            };
 
         // Raster-space bounding box over all control points of the mapping.
         let (mut min_rx, mut min_ry, mut max_rx, mut max_ry) = mapping.bbox();
@@ -370,13 +355,12 @@ pub fn convert(
         return Err(format!("max_zoom ({max_zoom}) must be >= min_zoom ({min_zoom})").into());
     }
 
-    let to_wgs84 = Proj::new_known_crs("EPSG:3857", "EPSG:4326")?;
     let mut min_lon = f64::INFINITY;
     let mut min_lat = f64::INFINITY;
     let mut max_lon = f64::NEG_INFINITY;
     let mut max_lat = f64::NEG_INFINITY;
     for p in &corners_merc {
-        let (lon, lat) = to_wgs84.transform2((p.x, p.y))?;
+        let (lon, lat) = web_mercator_to_lonlat(p.x, p.y);
         min_lon = min_lon.min(lon);
         min_lat = min_lat.min(lat);
         max_lon = max_lon.max(lon);
@@ -503,28 +487,20 @@ pub fn convert(
     let mut reported_bucket = 0usize;
 
     for batch in render_jobs.chunks(BATCH_SIZE) {
-        // Phase 1: Compute chunk requirements for all tiles in this batch (rayon;
-        // PROJ transforms are built per worker because `Proj` is not `Send`).
+        // Phase 1: Compute chunk requirements for all tiles in this batch (rayon).
         #[allow(clippy::type_complexity)]
         let batch_results: Vec<(TileJob, HashSet<ChunkKey>, Vec<(usize, TileMapping)>)> = batch
             .par_iter()
-            // Bound the number of splits so PROJ objects are built a handful of times per batch.
-            .with_min_len(32)
-            .map_init(
-                || make_inverse_projections(&source_specs),
-                |inverse_projs, job| {
-                    let inverse_projs = inverse_projs.as_ref().map_err(|e| e.clone())?;
-                    let (chunks, selected) = compute_chunk_requirements(
-                        (job.z, job.x, job.y),
-                        &source_specs,
-                        &source_bounds,
-                        inverse_projs,
-                        resampling,
-                    );
-                    Ok((*job, chunks, selected))
-                },
-            )
-            .collect::<Result<_, String>>()?;
+            .map(|job| {
+                let (chunks, selected) = compute_chunk_requirements(
+                    (job.z, job.x, job.y),
+                    &source_specs,
+                    &source_bounds,
+                    resampling,
+                );
+                (*job, chunks, selected)
+            })
+            .collect();
         let mut batch_chunks = HashSet::new();
         let batch_selections: Vec<(TileJob, Vec<(usize, TileMapping)>)> = batch_results
             .into_iter()

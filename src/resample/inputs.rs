@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use rayon::prelude::*;
 
-use super::{SourceMetadata, read_source_metadata};
+use super::{Crs, SourceMetadata, read_source_metadata};
 
 fn has_glob_meta(arg: &str) -> bool {
     arg.chars().any(|c| matches!(c, '*' | '?' | '[' | ']'))
@@ -55,12 +55,16 @@ pub(crate) fn load_source_metadata(
     input: &[String],
     src_crs: Option<&str>,
 ) -> Result<Vec<SourceMetadata>, Box<dyn std::error::Error>> {
+    let src_crs = src_crs
+        .map(Crs::parse)
+        .transpose()
+        .map_err(|e| format!("invalid --src-crs: {e}"))?;
     let paths = resolve_input_paths(input)?;
     let sources = paths
         .into_par_iter()
         .map(|path| -> Result<SourceMetadata, String> {
             let path_display = path.display().to_string();
-            read_source_metadata(path, src_crs)
+            read_source_metadata(path, src_crs.as_ref())
                 .map_err(|e| format!("failed to read metadata for {path_display}: {e}"))
         })
         .collect::<Result<Vec<_>, _>>()
@@ -129,8 +133,9 @@ mod tests {
     fn assert_gdal_nodata(filename: &str, src_crs: Option<&str>, expected: Option<&str>) {
         let path = test_fixtures_dir().join(filename);
         assert!(path.exists(), "fixture missing: {}", path.display());
-        let meta =
-            read_source_metadata(path, src_crs).expect("read_source_metadata should succeed");
+        let src_crs = src_crs.map(|s| Crs::parse(s).unwrap());
+        let meta = read_source_metadata(path, src_crs.as_ref())
+            .expect("read_source_metadata should succeed");
         assert_eq!(meta.gdal_nodata.as_deref().map(str::trim), expected);
     }
 
@@ -161,5 +166,17 @@ mod tests {
         let pattern = vec!["definitely_missing_*.tif".to_string()];
         let err3 = resolve_input_paths(&pattern).expect_err("expected missing glob error");
         assert!(err3.to_string().contains("glob pattern matched no files"));
+    }
+
+    #[test]
+    fn src_crs_overrides_embedded_crs() {
+        let read = |src_crs: Option<&Crs>| {
+            let path = test_fixtures_dir().join("gdal-nodata-0.tif");
+            read_source_metadata(path, src_crs).unwrap()
+        };
+        let embedded = read(None);
+        assert_ne!(embedded.georef.source_crs.name(), "EPSG:6677");
+        let overridden = read(Some(&Crs::parse("EPSG:6677").unwrap()));
+        assert_eq!(overridden.georef.source_crs.name(), "EPSG:6677");
     }
 }
