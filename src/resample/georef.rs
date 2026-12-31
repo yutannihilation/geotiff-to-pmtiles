@@ -255,11 +255,19 @@ fn source_epsg_from_geokeys(data: &[u16]) -> Result<u16, Box<dyn std::error::Err
     if data.len() < 4 {
         return Err("invalid GeoKeyDirectoryTag: too short".into());
     }
+    let model_type = geokey_short(data, 1024);
     let geographic = geokey_short(data, 2048);
     let projected = geokey_short(data, 3072);
 
     if let Some(code) = projected.filter(|code| *code != 0 && *code != 32767) {
         return Ok(code);
+    }
+    // Do not fall back to the geographic CRS, which is only the base of the projection.
+    if projected == Some(32767) || model_type == Some(1) {
+        return Err(
+            "the file has a custom projection without an EPSG code, which is not supported. Provide --src-crs with a PROJ string (`gdalsrsinfo -o proj4 <file>` shows the one of the file)."
+                .into(),
+        );
     }
     if let Some(code) = geographic.filter(|code| *code != 0 && *code != 32767) {
         return Ok(code);
@@ -341,6 +349,25 @@ mod tests {
         let (mx, my) = wgs84.to_web_mercator(24.9, 60.2).unwrap();
         let (x, y) = webmerc_to_tile(mx, my, z);
         tile_bounds_webmerc(z, x, y)
+    }
+
+    #[test]
+    fn custom_projection_does_not_fall_back_to_geographic_crs() {
+        let header = |n| vec![1, 1, 0, n];
+        let geographic = [2048, 0, 1, 4267];
+        let epsg = |keys: &[[u16; 4]]| {
+            let mut data = header(keys.len() as u16);
+            data.extend(keys.iter().flatten());
+            source_epsg_from_geokeys(&data).map_err(|e| e.to_string())
+        };
+        // User-defined ProjectedCSTypeGeoKey, as in USGS historical topographic maps
+        let e = epsg(&[[1024, 0, 1, 1], geographic, [3072, 0, 1, 32767]]).unwrap_err();
+        assert!(e.contains("custom projection"), "{e}");
+        // Projected model type without ProjectedCSTypeGeoKey
+        let e = epsg(&[[1024, 0, 1, 1], geographic]).unwrap_err();
+        assert!(e.contains("custom projection"), "{e}");
+        assert_eq!(epsg(&[[1024, 0, 1, 2], geographic]), Ok(4267));
+        assert_eq!(epsg(&[[1024, 0, 1, 1], [3072, 0, 1, 6677]]), Ok(6677));
     }
 
     #[test]

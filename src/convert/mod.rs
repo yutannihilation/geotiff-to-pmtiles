@@ -11,6 +11,7 @@ use std::sync::mpsc;
 use pmtiles::{Compression, PmTilesWriter, TileCoord, TileId, TileType};
 use rayon::prelude::*;
 use tiff::decoder::Decoder;
+use tiff::tags::Tag;
 
 use crate::cli::{PngCompression, Resampling, TileFormat};
 use crate::resample::{
@@ -663,9 +664,47 @@ fn open_sources(paths: &[PathBuf]) -> Result<SourceDecoders, Box<dyn std::error:
             .into());
         }
 
+        // The decoder returns raw YCbCr samples, which would be mistaken for RGB.
+        const PHOTOMETRIC_YCBCR: u32 = 6;
+        if decoder.get_tag_u32(Tag::PhotometricInterpretation).ok() == Some(PHOTOMETRIC_YCBCR) {
+            return Err(format!(
+                "{0}: YCbCr color (mostly used with JPEG compression) is not supported. Convert it to RGB, e.g. `gdal_translate -co TILED=YES -co COMPRESS=DEFLATE {0} <output>`",
+                path.display()
+            )
+            .into());
+        }
+
         decoders.push(decoder);
         layouts.push(layout);
     }
 
     Ok((decoders, layouts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tiff::encoder::{TiffEncoder, colortype};
+
+    #[test]
+    fn open_sources_rejects_ycbcr() {
+        let dir = std::env::temp_dir();
+        let path = |name| dir.join(format!("geotiff_to_pmtiles_{}_{name}", std::process::id()));
+        let (rgb, ycbcr) = (path("rgb.tif"), path("ycbcr.tif"));
+        TiffEncoder::new(File::create(&rgb).unwrap())
+            .unwrap()
+            .write_image::<colortype::RGB8>(2, 2, &[0; 12])
+            .unwrap();
+        TiffEncoder::new(File::create(&ycbcr).unwrap())
+            .unwrap()
+            .write_image::<colortype::YCbCr8>(2, 2, &[0; 12])
+            .unwrap();
+
+        assert!(open_sources(std::slice::from_ref(&rgb)).is_ok());
+        let err = open_sources(std::slice::from_ref(&ycbcr)).err().unwrap();
+        assert!(err.to_string().contains("YCbCr"), "{err}");
+
+        std::fs::remove_file(rgb).unwrap();
+        std::fs::remove_file(ycbcr).unwrap();
+    }
 }

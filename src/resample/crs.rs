@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use epsg_utils::crs::{AuthorityId, Crs as CrsDefinition, Datum, SingleCrs};
 use proj4rs::Proj;
 
+use super::datum_shifts::{DATUM_SHIFTS, DatumShift};
 use super::wgs84_datums::WGS84_EQUIVALENT_DATUMS;
 
 /// Radius of the Web Mercator sphere in metres.
@@ -34,6 +35,14 @@ pub(crate) struct Crs {
     proj: Proj,
     /// WGS 84 longitude/latitude to transform `proj` from and to.
     wgs84: &'static Proj,
+    approximate_shift: Option<ApproximateShift>,
+}
+
+/// A datum shift chosen by this tool, not by the user.
+#[derive(Clone)]
+struct ApproximateShift {
+    datum_name: String,
+    shift: &'static DatumShift,
 }
 
 impl Crs {
@@ -63,13 +72,30 @@ impl Crs {
             .map_err(|e| format!("{name}: {e}"))?;
         let datum = horizontal_datum(&definition)
             .ok_or_else(|| format!("{name} is not a projected or geographic CRS"))?;
+        if !is_in_degrees_if_geographic(&definition) {
+            return Err(format!(
+                "{name} is not supported because its coordinates are not in degrees"
+            )
+            .into());
+        }
         let mut proj_string = definition
             .to_proj_string()
             .map_err(|e| format!("{name}: {e}"))?;
 
         // The PROJ string has no datum shift (except what `+datum` implies), and
         // proj4rs would silently treat that as "no shift needed".
-        if !is_wgs84_equivalent(datum) {
+        let mut approximate_shift = None;
+        if is_wgs84_equivalent(datum) {
+            if !has_datum_shift(&proj_string) {
+                proj_string.push_str(" +towgs84=0,0,0");
+            }
+        } else if let Some(shift) = known_datum_shift(datum) {
+            proj_string.push_str(&format!(" +towgs84={}", shift.towgs84));
+            approximate_shift = Some(ApproximateShift {
+                datum_name: datum_name(datum).to_string(),
+                shift,
+            });
+        } else {
             return Err(format!(
                 "{name}: the shift from its datum ({}) to WGS 84 is unknown. Specify it with a PROJ string, e.g. --src-crs \"{} +towgs84=<dx>,<dy>,<dz>\"",
                 datum_name(datum),
@@ -77,11 +103,11 @@ impl Crs {
             )
             .into());
         }
-        if !has_datum_shift(&proj_string) {
-            proj_string.push_str(" +towgs84=0,0,0");
-        }
 
-        Self::new(name, &proj_string)
+        Ok(Self {
+            approximate_shift,
+            ..Self::new(name, &proj_string)?
+        })
     }
 
     fn from_proj_string(s: &str) -> Result<Self, Box<dyn std::error::Error>> {
@@ -101,12 +127,26 @@ impl Crs {
             .split_whitespace()
             .any(|param| param == "+nadgrids=@null");
         let wgs84 = if null_grid { &WGS84_NULL_GRID } else { &WGS84 };
-        Ok(Self { name, proj, wgs84 })
+        Ok(Self {
+            name,
+            proj,
+            wgs84,
+            approximate_shift: None,
+        })
     }
 
     /// The EPSG code or PROJ string this was created from.
     pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// A message to show to the user if an approximate datum shift is used.
+    pub(crate) fn approximate_shift_note(&self) -> Option<String> {
+        let ApproximateShift { datum_name, shift } = self.approximate_shift.as_ref()?;
+        Some(format!(
+            "using an approximate datum shift from {datum_name} to WGS 84 (+towgs84={}, accuracy: about {} m). Use --src-crs with a PROJ string to specify another one",
+            shift.towgs84, shift.accuracy
+        ))
     }
 
     pub(crate) fn to_web_mercator(
@@ -190,17 +230,52 @@ fn horizontal_datum(crs: &CrsDefinition) -> Option<&Datum> {
     }
 }
 
+/// `+proj=longlat` implies degrees, but some CRSs (e.g. EPSG:4807) use grads.
+fn is_in_degrees_if_geographic(crs: &CrsDefinition) -> bool {
+    let cs = match crs {
+        CrsDefinition::GeogCrs(crs) => &crs.coordinate_system,
+        CrsDefinition::CompoundCrs(crs) => {
+            match crs.components.iter().find_map(|c| match c {
+                SingleCrs::GeogCrs(crs) => Some(&crs.coordinate_system),
+                _ => None,
+            }) {
+                Some(cs) => cs,
+                None => return true,
+            }
+        }
+        _ => return true,
+    };
+    // The third axis, if any, is the height
+    cs.axes
+        .iter()
+        .take(2)
+        .filter_map(|axis| axis.unit.as_ref().or(cs.cs_unit.as_ref()))
+        .all(|unit| {
+            unit.conversion_factor
+                .is_some_and(|factor| (factor - 1f64.to_radians()).abs() < 1e-9)
+        })
+}
+
 fn is_wgs84_equivalent(datum: &Datum) -> bool {
+    datum_epsg(datum).is_some_and(|code| WGS84_EQUIVALENT_DATUMS.binary_search(&code).is_ok())
+}
+
+fn known_datum_shift(datum: &Datum) -> Option<&'static DatumShift> {
+    let code = datum_epsg(datum)?;
+    DATUM_SHIFTS.iter().find(|shift| shift.datum == code)
+}
+
+fn datum_epsg(datum: &Datum) -> Option<i64> {
     let identifiers = match datum {
         Datum::ReferenceFrame(frame) => &frame.identifiers,
         Datum::Ensemble(ensemble) => &ensemble.identifiers,
     };
-    identifiers.iter().any(|id| match id.authority_unique_id {
-        AuthorityId::Number(n) if id.authority_name == "EPSG" => {
-            WGS84_EQUIVALENT_DATUMS.binary_search(&(n as i64)).is_ok()
-        }
-        _ => false,
-    })
+    identifiers
+        .iter()
+        .find_map(|id| match id.authority_unique_id {
+            AuthorityId::Number(n) if id.authority_name == "EPSG" => Some(n as i64),
+            _ => None,
+        })
 }
 
 fn datum_name(datum: &Datum) -> &str {
@@ -267,6 +342,42 @@ mod tests {
                 19445574.400695,
                 -4418778.858844,
             ),
+            // Built-in datum shifts: Tokyo, OSGB36, CH1903+, Amersfoort, NTF (Paris)
+            (
+                "EPSG:30169",
+                -12000.0,
+                -35000.0,
+                15551055.752976,
+                4257728.344926,
+            ),
+            (
+                "EPSG:27700",
+                530000.0,
+                180000.0,
+                -14288.295295,
+                6710932.763392,
+            ),
+            (
+                "EPSG:2056",
+                2600000.0,
+                1200000.0,
+                828064.773290,
+                5934093.187678,
+            ),
+            (
+                "EPSG:28992",
+                155000.0,
+                463000.0,
+                599700.751356,
+                6828231.372688,
+            ),
+            (
+                "EPSG:27572",
+                600000.0,
+                2428000.0,
+                260098.620600,
+                6249506.386146,
+            ),
             // Datum shift given by the user (Tokyo)
             (
                 "+proj=longlat +ellps=bessel +towgs84=-146.414,507.337,680.507",
@@ -284,7 +395,8 @@ mod tests {
                 "{def}: got ({mx}, {my})"
             );
             let (bx, by) = crs.web_mercator_to_crs(mx, my).unwrap();
-            assert!((bx - x).hypot(by - y) < 1e-3, "{def}: got ({bx}, {by})");
+            // Not exact because a datum shift changes the height, which is discarded
+            assert!((bx - x).hypot(by - y) < 1e-2, "{def}: got ({bx}, {by})");
         }
     }
 
@@ -323,8 +435,8 @@ mod tests {
 
     #[test]
     fn rejects_unknown_datum_shift() {
-        // Tokyo, Tokyo (projected), NAD27
-        for def in ["EPSG:4301", "EPSG:30169", "EPSG:4267"] {
+        // NAD27, NAD27 (projected), ED50
+        for def in ["EPSG:4267", "EPSG:26710", "EPSG:4230"] {
             let e = parse_error(def);
             assert!(e.contains("is unknown") && e.contains("+towgs84="), "{e}");
         }
@@ -333,18 +445,30 @@ mod tests {
     }
 
     #[test]
+    fn notes_only_approximate_shifts() {
+        let note = |def| Crs::parse(def).unwrap().approximate_shift_note();
+        assert!(note("EPSG:30169").unwrap().contains("Tokyo"));
+        assert!(note("EPSG:6677").is_none());
+        assert!(note("+proj=longlat +ellps=bessel +towgs84=-146,507,680").is_none());
+    }
+
+    #[test]
     fn rejects_unsupported_definitions() {
         for def in ["WGS 84", "4326", "EPSG:abc", "PROJCS[\"x\"]"] {
             assert!(parse_error(def).contains("unsupported CRS"), "{def}");
         }
-        // Unknown code, vertical CRS, geocentric CRS
-        for def in ["EPSG:1", "EPSG:5773", "EPSG:4978"] {
+        // Unknown code, vertical CRS, geocentric CRS, coordinates in grads
+        for def in ["EPSG:1", "EPSG:5773", "EPSG:4978", "EPSG:4807"] {
             parse_error(def);
         }
     }
 
     #[test]
-    fn datum_table_is_sorted() {
+    fn datum_tables_are_consistent() {
         assert!(WGS84_EQUIVALENT_DATUMS.is_sorted());
+        assert!(DATUM_SHIFTS.is_sorted_by_key(|shift| shift.datum));
+        for shift in DATUM_SHIFTS {
+            assert!(!WGS84_EQUIVALENT_DATUMS.contains(&shift.datum));
+        }
     }
 }

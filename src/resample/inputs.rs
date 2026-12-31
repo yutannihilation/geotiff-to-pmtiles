@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use rayon::prelude::*;
@@ -69,6 +70,14 @@ pub(crate) fn load_source_metadata(
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+    let notes: BTreeSet<String> = sources
+        .iter()
+        .filter_map(|source| source.georef.source_crs.approximate_shift_note())
+        .collect();
+    for note in notes {
+        eprintln!("note: {note}");
+    }
     Ok(sources)
 }
 
