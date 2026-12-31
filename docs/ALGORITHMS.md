@@ -91,19 +91,11 @@ which positions are bilinearly interpolated.
 
 Matched nodata pixels are treated as transparent (`alpha=0`) and excluded from interpolation.
 
-The comparison is exact. JPEG-compressed sources are lossy, so pixels near a nodata area may differ slightly from the nodata value and remain as specks.
-
 ## YCbCr Color
 
-YCbCr sources, which are mostly JPEG-compressed, are converted to RGB once when a chunk is decoded, so nodata matching and resampling always work on RGB. The `tiff` crate decompresses the JPEG and upsamples the chroma. The conversion is that of ITU-R BT.601 with full-range values:
-
-```
-R = Y + 1.402 (Cr - 128)
-G = Y - 0.344 (Cb - 128) - 0.714 (Cr - 128)
-B = Y + 1.772 (Cb - 128)
-```
+YCbCr sources, which are mostly JPEG-compressed, are converted to RGB once when a chunk is decoded, so nodata matching and resampling always work on RGB. The `tiff` crate decompresses the JPEG and upsamples the chroma. The conversion is that of ITU-R BT.601 with full-range values.
 
 ## Unsupported Features
 
 - **Planar TIFF** (`PlanarConfiguration=2`): rejected at load time. Only chunky/interleaved layout is supported.
-- **Some kinds of YCbCr color**: rejected at load time if not 8-bit, if `YCbCrCoefficients` is not ITU-R BT.601, or if the chroma is subsampled and the compression is not JPEG.
+- **Some kinds of YCbCr color**: rejected at load time. See `README.md` for the list.
