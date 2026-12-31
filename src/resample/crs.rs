@@ -168,13 +168,27 @@ impl Crs {
     ) -> Result<(f64, f64), Box<dyn std::error::Error>> {
         let clamp_latitude = |lat: f64| lat.clamp(-FRAC_PI_2, FRAC_PI_2);
         let (lon, lat) = if self.proj.is_latlong() {
+            // Half a pixel is a few degrees at most
+            if y.abs() > 100.0 {
+                return Err(format!(
+                    "latitude {y} is out of range. The coordinates are probably not in degrees, i.e. {} is not the right CRS",
+                    self.name
+                )
+                .into());
+            }
             let x = x.to_radians();
             // A datum shift fails beyond the poles
             let y = clamp_latitude(y.to_radians());
             let (lon, lat) = transform(&self.proj, self.wgs84, x, y)?;
-            (unwrap_longitude(lon, x), lat)
+            (nearest_longitude(lon, x), lat)
         } else {
-            transform(&self.proj, self.wgs84, x, y)?
+            let (lon, lat) = transform(&self.proj, self.wgs84, x, y)?;
+            if self.proj.from_greenwich() == 0.0 {
+                (lon, lat)
+            } else {
+                // proj4rs wraps longitudes before it adds the prime meridian
+                (nearest_longitude(lon, 0.0), lat)
+            }
         };
         let lat = clamp_latitude(lat);
         finite(EARTH_RADIUS * lon, EARTH_RADIUS * lat.tan().asinh())
@@ -189,7 +203,7 @@ impl Crs {
         let (x, y) = transform(self.wgs84, &self.proj, lon, lat)?;
         if self.proj.is_latlong() {
             // Otherwise, the tile would be torn apart at the antimeridian.
-            let x = unwrap_longitude(x, lon);
+            let x = nearest_longitude(x, lon);
             finite(x.to_degrees(), y.to_degrees())
         } else {
             finite(x, y)
@@ -209,10 +223,12 @@ fn web_mercator_to_lonlat_radians(x: f64, y: f64) -> (f64, f64) {
     (x / EARTH_RADIUS, (y / EARTH_RADIUS).sinh().atan())
 }
 
-/// Undo the flip between 180° and -180° that a datum shift can cause, by choosing the
-/// equivalent of `lon` nearest to the longitude before the shift. Angles are in radians.
-fn unwrap_longitude(lon: f64, original: f64) -> f64 {
-    lon + TAU * ((original - lon) / TAU).round()
+/// The equivalent of `lon` nearest to `reference`. Angles are in radians.
+///
+/// With the longitude before a datum shift as `reference`, it undoes the flip between
+/// 180° and -180° that the shift can cause.
+fn nearest_longitude(lon: f64, reference: f64) -> f64 {
+    lon + TAU * ((reference - lon) / TAU).round()
 }
 
 /// Transform a point between CRSs. Angles are in radians.
@@ -490,6 +506,25 @@ mod tests {
                     assert!(y * sign > EDGE, "{def}: {lat} -> {y}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn longitude_is_normalized_with_prime_meridian() {
+        // Ferro is 17°40' west of Greenwich, so the central meridian is -181°
+        let crs = Crs::parse("+proj=tmerc +lon_0=-163.3333333 +pm=ferro +datum=WGS84").unwrap();
+        let (x, y) = crs.to_web_mercator(0.0, 0.0).unwrap();
+        let (lon, _) = web_mercator_to_lonlat(x, y);
+        assert!((lon - 179.0).abs() < 1e-6, "{lon}");
+    }
+
+    #[test]
+    fn rejects_metres_in_geographic_crs() {
+        // With and without a datum shift
+        for def in ["EPSG:4301", "EPSG:4326"] {
+            let crs = Crs::parse(def).unwrap();
+            let e = crs.to_web_mercator(-12000.0, -35000.0).unwrap_err();
+            assert!(e.to_string().contains("not in degrees"), "{e}");
         }
     }
 
