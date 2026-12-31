@@ -243,7 +243,8 @@ impl TileMapping {
                 exact(1.0, 1.0),
             ],
         );
-        let mut threshold_src_px = None;
+        // In source pixels, set in the first pass
+        let mut threshold = 0.0;
 
         while mapping.cells < Self::MAX_CELLS {
             let fine = mapping.cells * 2;
@@ -275,36 +276,31 @@ impl TileMapping {
                 for (u, v) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
                     update_max_err(exact(u, v), u, v);
                 }
-            }
 
-            let threshold = match threshold_src_px {
-                Some(threshold) => threshold,
-                None => {
-                    // Source pixels per output pixel, taken from the shortest tile edge so the
-                    // threshold is never looser than the visible error in any direction.
-                    // Edges are measured via their midpoints, because the ends can be the
-                    // same place (180°W and 180°E at z0).
-                    let p = |i: usize, j: usize| fine_grid[j * stride + i];
-                    let edge = |a, mid, b| distance(a, mid) + distance(mid, b);
-                    let shortest = [
-                        edge(p(0, 0), p(1, 0), p(2, 0)),
-                        edge(p(0, 2), p(1, 2), p(2, 2)),
-                        edge(p(0, 0), p(0, 1), p(0, 2)),
-                        edge(p(2, 0), p(2, 1), p(2, 2)),
-                    ]
-                    .into_iter()
-                    // Not true for NaN, i.e. edges with a failed point
-                    .filter(|length| *length > 0.0)
-                    .reduce(f64::min);
-                    if shortest.is_none() && max_err.is_finite() {
-                        return Err(
-                            "degenerate tile mapping: tile collapses in source raster space".into(),
-                        );
-                    }
-                    let scale = shortest.unwrap_or(0.0) / tile_size_px as f64;
-                    *threshold_src_px.insert(max_error_out_px * scale)
+                // Source pixels per output pixel, taken from the shortest tile edge so the
+                // threshold is never looser than the visible error in any direction.
+                // Edges are measured via their midpoints, because the ends can be the
+                // same place (180°W and 180°E at z0).
+                let p = |i: usize, j: usize| fine_grid[j * stride + i];
+                let edge = |a, mid, b| distance(a, mid) + distance(mid, b);
+                let shortest = [
+                    edge(p(0, 0), p(1, 0), p(2, 0)),
+                    edge(p(0, 2), p(1, 2), p(2, 2)),
+                    edge(p(0, 0), p(0, 1), p(0, 2)),
+                    edge(p(2, 0), p(2, 1), p(2, 2)),
+                ]
+                .into_iter()
+                // Not true for NaN, i.e. edges with a failed point
+                .filter(|length| *length > 0.0)
+                .reduce(f64::min);
+                if shortest.is_none() && max_err.is_finite() {
+                    return Err(
+                        "degenerate tile mapping: tile collapses in source raster space".into(),
+                    );
                 }
-            };
+                let scale = shortest.unwrap_or(0.0) / tile_size_px as f64;
+                threshold = max_error_out_px * scale;
+            }
             if max_err <= threshold {
                 break;
             }
@@ -329,16 +325,10 @@ impl TileMapping {
         let mut mapping = Self {
             cells,
             grid,
-            usable: Vec::new(),
+            usable: vec![true; cells * cells],
         };
-        mapping.usable = (0..cells * cells)
-            .map(|idx| {
-                mapping
-                    .corners(idx % cells, idx / cells)
-                    .iter()
-                    .all(|p| p.x.is_finite() && p.y.is_finite())
-            })
-            .collect();
+        // The center is finite only if all corners are.
+        mapping.retain_cells(|_, _, p| p.x.is_finite() && p.y.is_finite());
         mapping
     }
 

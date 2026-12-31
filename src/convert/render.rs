@@ -12,7 +12,7 @@ use super::source::SourceSampler;
 /// constant (column step) or linear (row step) only inside one grid cell;
 /// `next_switch` is the pixel index at which the cursor must be re-seeded from
 /// the next cell.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct RowSampleCursor {
     source_idx: usize,
     x: f64,
@@ -211,13 +211,8 @@ fn seed_cursor(
             source_idx,
             x: OUTSIDE_RASTER,
             y: OUTSIDE_RASTER,
-            dx: 0.0,
-            dy: 0.0,
-            row_dx: 0.0,
-            row_dy: 0.0,
-            row_ddx: 0.0,
-            row_ddy: 0.0,
             next_switch,
+            ..Default::default()
         };
     }
     let (left, right) = mapping.row_segment(v, cu);
@@ -568,13 +563,14 @@ mod tests {
     #[test]
     fn unusable_cells_are_transparent() {
         // One output pixel per source pixel. The upper-left quarter can't be projected.
+        let denom = pixel_step_denom();
         let mapping = TileMapping::refine(0.125, TILE_SIZE, |u, v| {
             if u < 0.5 && v < 0.5 {
                 return Err("out of projection domain".into());
             }
             Ok(Pt {
-                x: 511.0 * u - 254.0,
-                y: 511.0 * v - 254.0,
+                x: denom * u - 254.0,
+                y: denom * v - 254.0,
             })
         })
         .unwrap();

@@ -82,7 +82,8 @@ pub(crate) fn tile_mapping_in_georef_raster(
     // it may straddle the meridian where the projection is cut open, or the projection
     // may return the same coordinates for two places. Such a cell doesn't come back to
     // where it was. Coarser grids don't need the check: a cut can't meet the error target,
-    // nor can a tile large enough to contain both of such places.
+    // nor can a tile large enough to contain both of such places. At fine zoom levels, the
+    // check could even drop good cells, which are not much larger than its rounding error.
     if mapping.cells() == TileMapping::MAX_CELLS {
         let half_cell = 0.5 / mapping.cells() as f64;
         mapping.retain_cells(|u, v, p| {
@@ -369,11 +370,20 @@ mod tests {
         worst
     }
 
-    fn helsinki_tile(z: u8) -> TileBounds {
+    fn lonlat_to_web_mercator(lon: f64, lat: f64) -> (f64, f64) {
         let wgs84 = Crs::parse("EPSG:4326").unwrap();
-        let (mx, my) = wgs84.to_web_mercator(24.9, 60.2).unwrap();
+        wgs84.to_web_mercator(lon, lat).unwrap()
+    }
+
+    /// Bounds of the tile containing a Web Mercator position.
+    fn tile_at(mx: f64, my: f64, z: u8) -> TileBounds {
         let (x, y) = webmerc_to_tile(mx, my, z);
         tile_bounds_webmerc(z, x, y)
+    }
+
+    fn helsinki_tile(z: u8) -> TileBounds {
+        let (mx, my) = lonlat_to_web_mercator(24.9, 60.2);
+        tile_at(mx, my, z)
     }
 
     #[test]
@@ -416,13 +426,9 @@ mod tests {
         assert!(err <= 0.125, "error {err} output px");
     }
 
-    /// 100x100 px raster of 10 km centered on `lon`/`lat`.
-    fn georef_10km(crs: &str, lon: f64, lat: f64) -> Georef {
+    /// 100x100 px raster of 10 km centered on a Web Mercator position.
+    fn georef_10km(crs: &str, mx: f64, my: f64) -> Georef {
         let source_crs = Crs::parse(crs).unwrap();
-        let (mx, my) = Crs::parse("EPSG:4326")
-            .unwrap()
-            .to_web_mercator(lon, lat)
-            .unwrap();
         let (x, y) = source_crs.web_mercator_to_crs(mx, my).unwrap();
         Georef {
             source_crs,
@@ -449,14 +455,10 @@ mod tests {
             // Cut open at 30°W, where a cell spans the whole raster
             ("EPSG:3832", 150.1, 10.1),
         ] {
-            let georef = georef_10km(crs, lon, lat);
-            let (mx, my) = Crs::parse("EPSG:4326")
-                .unwrap()
-                .to_web_mercator(lon, lat)
-                .unwrap();
+            let (mx, my) = lonlat_to_web_mercator(lon, lat);
+            let georef = georef_10km(crs, mx, my);
             for z in 0..=3 {
-                let (tx, ty) = webmerc_to_tile(mx, my, z);
-                let bounds = tile_bounds_webmerc(z, tx, ty);
+                let bounds = tile_at(mx, my, z);
                 let mapping = tile_mapping_in_georef_raster(&georef, &bounds, 0.125)
                     .unwrap_or_else(|e| panic!("{crs} z{z}: {e}"));
 
@@ -466,7 +468,8 @@ mod tests {
                 let (ci, cj) = (mapping.cell_index(u), mapping.cell_index(v));
                 assert!(mapping.is_usable(ci, cj), "{crs} z{z}");
                 let p = mapping.eval(u, v);
-                let out_px = (bounds.ur.x - bounds.ul.x) / 512.0 / 100.0 * lat.to_radians().cos();
+                let out_px =
+                    (bounds.ur.x - bounds.ul.x) / TILE_SIZE as f64 / 100.0 * lat.to_radians().cos();
                 let err = (p.x - 50.0).hypot(p.y - 50.0) / out_px;
                 assert!(err <= 0.125, "{crs} z{z}: error {err} output px");
 
