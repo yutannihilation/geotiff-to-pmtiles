@@ -121,6 +121,23 @@ fn normalize_slice<T>(data: &[T], to_f64: impl Fn(&T) -> f64) -> Vec<u8> {
         .collect()
 }
 
+/// Convert interleaved 8-bit YCbCr (ITU-R BT.601, full range) to RGB in place.
+///
+/// The `tiff` crate decompresses JPEG and upsamples the chroma, but leaves the color as is.
+/// Uses the same 16-bit fixed-point arithmetic as libjpeg.
+pub(super) fn ycbcr_to_rgb(data: &mut [u8]) {
+    const HALF: i32 = 1 << 15;
+    for px in data.as_chunks_mut::<3>().0 {
+        let y = i32::from(px[0]);
+        let cb = i32::from(px[1]) - 128;
+        let cr = i32::from(px[2]) - 128;
+        let r = y + ((91881 * cr + HALF) >> 16); // 1.402
+        let g = y + ((-22554 * cb - 46802 * cr + HALF) >> 16); // 0.34414, 0.71414
+        let b = y + ((116130 * cb + HALF) >> 16); // 1.772
+        *px = [r, g, b].map(|v| v.clamp(0, 255) as u8);
+    }
+}
+
 pub(super) struct SourceSampler {
     pub(super) reader: ChunkedTiffSampler,
 }

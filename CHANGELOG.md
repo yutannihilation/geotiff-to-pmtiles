@@ -21,7 +21,7 @@
 
 - Reprojection accuracy: the tile → source pixel mapping is now an adaptively refined bilinear grid instead of a 4-corner interpolation. Corner-only mapping was off by about 1 output pixel at z8, 4 px at z6 and 15–25 px at z4; the error is now kept at about 0.125 output pixels. Tiles at fine zoom levels are unchanged.
 - GeoTIFFs with a custom projection (without an EPSG code) are now a clear error. Previously, projected coordinates were treated as degrees.
-- GeoTIFFs with YCbCr color (mostly JPEG-compressed) are now an error. Previously, they were converted with wrong colors.
+- GeoTIFFs with YCbCr color (mostly JPEG-compressed) are now converted with correct colors. Previously, Y, Cb and Cr were treated as R, G and B. Uncommon kinds of YCbCr that cannot be converted are an error.
 
 ## [v0.0.14] (2026-03-31)
 

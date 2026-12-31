@@ -4,13 +4,14 @@ mod source;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read, Seek};
 use std::path::PathBuf;
 use std::sync::mpsc;
 
 use pmtiles::{Compression, PmTilesWriter, TileCoord, TileId, TileType};
 use rayon::prelude::*;
-use tiff::decoder::Decoder;
+use tiff::ColorType;
+use tiff::decoder::{Decoder, ifd};
 use tiff::tags::Tag;
 
 use crate::cli::{PngCompression, Resampling, TileFormat};
@@ -22,11 +23,15 @@ use crate::resample::{
 
 use self::cache::{ChunkData, ChunkKey};
 use self::render::{render_tile_chunked, source_margin};
-use self::source::{ChunkLayout, ChunkedTiffSampler, SourceSampler, normalize_decoding_result};
+use self::source::{
+    ChunkLayout, ChunkedTiffSampler, SourceSampler, normalize_decoding_result, ycbcr_to_rgb,
+};
 
 /// Default batch size for tile processing. Controls memory: each batch pre-loads
 /// all needed TIFF chunks before rendering.
 const BATCH_SIZE: usize = 256;
+
+const TAG_YCBCR_COEFFICIENTS: Tag = Tag::Unknown(529);
 
 #[allow(dead_code)]
 pub struct ConvertOptions<'a> {
@@ -190,10 +195,14 @@ fn read_chunks(
         chunk_indices.sort_unstable();
         let layout = &layouts[*source_idx];
         let decoder = &mut decoders[*source_idx];
+        let is_ycbcr = matches!(decoder.colortype(), Ok(ColorType::YCbCr(_)));
 
         for &chunk_idx in chunk_indices.iter() {
             let result = decoder.read_chunk(chunk_idx)?;
-            let data = normalize_decoding_result(result);
+            let mut data = normalize_decoding_result(result);
+            if is_ycbcr {
+                ycbcr_to_rgb(&mut data);
+            }
 
             let (cw, ch) = layout.chunk_data_dimensions(chunk_idx);
             let cw = cw as usize;
@@ -664,15 +673,12 @@ fn open_sources(paths: &[PathBuf]) -> Result<SourceDecoders, Box<dyn std::error:
             .into());
         }
 
-        // The decoder returns raw YCbCr samples, which would be mistaken for RGB.
-        const PHOTOMETRIC_YCBCR: u32 = 6;
-        if decoder.get_tag_u32(Tag::PhotometricInterpretation).ok() == Some(PHOTOMETRIC_YCBCR) {
-            return Err(format!(
-                "{0}: YCbCr color (mostly used with JPEG compression) is not supported. Convert it to RGB, e.g. `gdal_translate -co TILED=YES -co COMPRESS=DEFLATE {0} <output>`",
+        check_ycbcr_support(&mut decoder).map_err(|e| {
+            format!(
+                "{0}: unsupported YCbCr color: {e}. Convert it to RGB, e.g. `gdal_translate -co TILED=YES -co COMPRESS=DEFLATE {0} <output>`",
                 path.display()
             )
-            .into());
-        }
+        })?;
 
         decoders.push(decoder);
         layouts.push(layout);
@@ -681,30 +687,141 @@ fn open_sources(paths: &[PathBuf]) -> Result<SourceDecoders, Box<dyn std::error:
     Ok((decoders, layouts))
 }
 
+/// Return an error if the image is YCbCr of a kind that `ycbcr_to_rgb()` can't convert.
+/// Images of other color types are always accepted.
+fn check_ycbcr_support<R: Read + Seek>(
+    decoder: &mut Decoder<R>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Ok(ColorType::YCbCr(bits)) = decoder.colortype() else {
+        return Ok(());
+    };
+    if bits != 8 {
+        return Err(format!("{bits} bits per sample").into());
+    }
+
+    // Fails if the chroma is subsampled and the compression is not JPEG.
+    decoder.image_chunk_buffer_layout(0)?;
+
+    // ITU-R BT.601, which is also the default when the tag is missing.
+    const STANDARD: [f64; 3] = [0.299, 0.587, 0.114];
+    if let Some(value) = decoder.find_tag(TAG_YCBCR_COEFFICIENTS)? {
+        // `Value::into_f64_vec()` doesn't accept rationals.
+        let coefficients: Vec<f64> = match &value {
+            ifd::Value::List(values) => values
+                .iter()
+                .filter_map(|v| match v {
+                    ifd::Value::Rational(n, d) => Some(f64::from(*n) / f64::from(*d)),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let is_standard = coefficients.len() == STANDARD.len()
+            && coefficients
+                .iter()
+                .zip(STANDARD)
+                .all(|(c, s)| (c - s).abs() < 1e-3);
+        if !is_standard {
+            return Err(format!("non-standard YCbCrCoefficients {value:?}").into());
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tiff::encoder::{TiffEncoder, colortype};
+    use tiff::encoder::{Rational, TiffEncoder, colortype};
+
+    /// Write a 2x1 uncompressed YCbCr TIFF to a temporary file and pass its path to `f`.
+    fn with_ycbcr_tiff<T>(
+        name: &str,
+        coefficients: Option<[u32; 3]>,
+        subsampling: Option<[u16; 2]>,
+        f: impl FnOnce(PathBuf) -> T,
+    ) -> T {
+        let path = std::env::temp_dir().join(format!(
+            "geotiff_to_pmtiles_{}_{name}.tif",
+            std::process::id()
+        ));
+        let mut encoder = TiffEncoder::new(File::create(&path).unwrap()).unwrap();
+        let mut image = encoder.new_image::<colortype::YCbCr8>(2, 1).unwrap();
+        if let Some(c) = coefficients {
+            let c = c.map(|n| Rational { n, d: 10000 });
+            image
+                .encoder()
+                .write_tag(TAG_YCBCR_COEFFICIENTS, &c[..])
+                .unwrap();
+        }
+        if let Some(s) = subsampling {
+            image
+                .encoder()
+                .write_tag(Tag::ChromaSubsampling, &s[..])
+                .unwrap();
+        }
+        // Red and mid gray
+        image.write_data(&[76, 85, 255, 128, 128, 128]).unwrap();
+
+        let result = f(path.clone());
+        std::fs::remove_file(path).unwrap();
+        result
+    }
+
+    /// Read all chunks of a file in the order of the index.
+    fn read_all_chunks(path: PathBuf) -> Vec<ChunkData> {
+        let (mut decoders, layouts) = open_sources(&[path]).unwrap();
+        let keys: Vec<_> = (0..layouts[0].chunk_count)
+            .map(|chunk_idx| ChunkKey {
+                source_idx: 0,
+                chunk_idx,
+            })
+            .collect();
+        let needed = keys.iter().copied().collect();
+        let mut chunks = read_chunks(&needed, &mut decoders, &layouts).unwrap();
+        keys.iter().map(|k| chunks.remove(k).unwrap()).collect()
+    }
 
     #[test]
-    fn open_sources_rejects_ycbcr() {
-        let dir = std::env::temp_dir();
-        let path = |name| dir.join(format!("geotiff_to_pmtiles_{}_{name}", std::process::id()));
-        let (rgb, ycbcr) = (path("rgb.tif"), path("ycbcr.tif"));
-        TiffEncoder::new(File::create(&rgb).unwrap())
-            .unwrap()
-            .write_image::<colortype::RGB8>(2, 2, &[0; 12])
-            .unwrap();
-        TiffEncoder::new(File::create(&ycbcr).unwrap())
-            .unwrap()
-            .write_image::<colortype::YCbCr8>(2, 2, &[0; 12])
-            .unwrap();
+    fn read_chunks_converts_ycbcr_to_rgb() {
+        for (name, coefficients) in [
+            ("default", None),
+            ("standard_coefficients", Some([2990, 5870, 1140])),
+        ] {
+            let chunks = with_ycbcr_tiff(name, coefficients, None, read_all_chunks);
+            assert_eq!(chunks[0].stride, 3);
+            assert_eq!(chunks[0].data, [254, 0, 0, 128, 128, 128]);
+        }
+    }
 
-        assert!(open_sources(std::slice::from_ref(&rgb)).is_ok());
-        let err = open_sources(std::slice::from_ref(&ycbcr)).err().unwrap();
-        assert!(err.to_string().contains("YCbCr"), "{err}");
+    #[test]
+    fn read_chunks_converts_jpeg_ycbcr_to_rgb() {
+        // 24x32 pixels in 16x16 tiles, 4:2:0 subsampling. Each tile has a single color.
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ycbcr-jpeg.tif");
+        let chunks = read_all_chunks(path);
+        let expected = [[200, 30, 40], [30, 160, 60], [40, 50, 180], [240, 220, 90]];
+        assert_eq!(chunks.len(), expected.len());
+        for (i, (chunk, expected)) in chunks.iter().zip(expected).enumerate() {
+            assert_eq!(chunk.width, if i % 2 == 0 { 16 } else { 8 });
+            assert_eq!((chunk.height, chunk.stride), (16, 3));
+            for px in chunk.data.as_chunks::<3>().0 {
+                let is_close = px.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2);
+                assert!(is_close, "tile {i}: {px:?} != {expected:?}");
+            }
+        }
+    }
 
-        std::fs::remove_file(rgb).unwrap();
-        std::fs::remove_file(ycbcr).unwrap();
+    #[test]
+    fn open_sources_rejects_unsupported_ycbcr() {
+        for (name, coefficients, subsampling, expected) in [
+            // ITU-R BT.709
+            ("bt709", Some([2126, 7152, 722]), None, "YCbCrCoefficients"),
+            ("subsampled", None, Some([2, 2]), "chroma subsampling"),
+        ] {
+            let err = with_ycbcr_tiff(name, coefficients, subsampling, |path| {
+                open_sources(&[path]).err().unwrap().to_string()
+            });
+            assert!(err.contains(expected), "{err}");
+        }
     }
 }
