@@ -6,6 +6,12 @@
 ### Breaking changes
 
 - The default resampling method is now `average` instead of `bilinear`. Tiles at zoom levels where the source is downsampled change; tiles where it is upsampled do not, except on the seam between adjacent inputs. Pass `--resampling bilinear` to get the previous output.
+- PROJ is replaced with `epsg-utils` and `proj4rs`.
+  - Inputs whose datum shift to WGS 84 is unknown (e.g. NAD27, ED50) are now an error. Specify the shift with `--src-crs`, e.g. `--src-crs "+proj=utm +zone=13 +ellps=clrk66 +units=m +towgs84=-8,160,176"`.
+  - Some national datums (e.g. Tokyo Datum, OSGB36, CH1903+, Amersfoort) use a built-in approximate shift, and a note with its accuracy is printed. For datums that differ from WGS 84 by less than 2 m, such as NAD83(CSRS), the difference is ignored.
+  - `--src-crs` accepts only EPSG codes and PROJ strings. WKT and CRS names are no longer supported.
+  - Some deprecated EPSG codes, and geographic CRSs in grads (e.g. EPSG:4807), are no longer supported.
+- `--src-crs` now overrides the CRS of the input files. Previously, it was ignored if a file had one.
 
 ### New features
 
@@ -14,6 +20,8 @@
 ### Bug fixes
 
 - Reprojection accuracy: the tile → source pixel mapping is now an adaptively refined bilinear grid instead of a 4-corner interpolation. Corner-only mapping was off by about 1 output pixel at z8, 4 px at z6 and 15–25 px at z4; the error is now kept at about 0.125 output pixels. Tiles at fine zoom levels are unchanged.
+- GeoTIFFs with a custom projection (without an EPSG code) are now a clear error. Previously, projected coordinates were treated as degrees.
+- GeoTIFFs with YCbCr color (mostly JPEG-compressed) are now an error. Previously, they were converted with wrong colors.
 
 ## [v0.0.14] (2026-03-31)
 

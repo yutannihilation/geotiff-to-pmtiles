@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use super::Crs;
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Pt {
     pub(crate) x: f64,
@@ -124,7 +126,7 @@ impl NoDataSpec {
 }
 
 pub(crate) struct Georef {
-    pub(crate) source_crs: String,
+    pub(crate) source_crs: Crs,
     pub(crate) forward: GeoTransform,
     pub(crate) raster_offset: f64,
 }

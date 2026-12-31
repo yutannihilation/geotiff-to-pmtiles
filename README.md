@@ -26,7 +26,7 @@ Arguments:
 
 Options:
   -o, --output <OUTPUT>          Output PMTiles path [default: out.pmtiles]
-      --src-crs <SRC_CRS>        Source CRS when GeoKeyDirectoryTag is missing (e.g. "EPSG:4326")
+      --src-crs <SRC_CRS>        Source CRS as an EPSG code (e.g. "EPSG:4326") or a PROJ string. Overrides the CRS of the input files
       --nodata <NODATA>          NoData value, e.g. "0" or "255,255,255"
       --min-zoom <MIN_ZOOM>      Minimum zoom level. If omitted, it is auto-determined
       --max-zoom <MAX_ZOOM>      Maximum zoom level. If omitted, defaults to min_zoom + 3
@@ -74,7 +74,12 @@ All tiles are 512×512 pixels. When using the tiles in a map viewer, set `tileSi
 
 ## Notes
 - If GeoTIFF georeferencing tags are missing, the tool falls back to adjacent world files (`.tfw`, `.TFW`, `.tifw`, `.TIFW`) when available.
-- `--src-crs` is required when CRS metadata is missing.
+- `--src-crs` is required when CRS metadata is missing. It accepts an EPSG code or a PROJ string, and overrides the CRS of the input files if they have one.
+- Datum shifts to WGS 84:
+  - Datums within 2 m of WGS 84 (e.g. JGD2011, NAD83, ETRS89) are used without a shift.
+  - For some national datums (e.g. Tokyo Datum, OSGB36, CH1903+, Amersfoort), a built-in approximate shift is used and a note with its accuracy is printed. See `src/resample/datum_shifts.rs` for the list.
+  - Any other datum (e.g. NAD27, ED50) is an error because the shift is unknown. Specify it with a PROJ string, e.g. `--src-crs "+proj=utm +zone=13 +ellps=clrk66 +units=m +towgs84=-8,160,176"`. This also replaces a built-in shift.
+- Custom projections (without an EPSG code) in a GeoTIFF are not read. Specify them with `--src-crs`; `gdalsrsinfo -o proj4 <file>` shows the PROJ string.
 - `--nodata` supports values like `0` or `255,255,255` and maps nodata output to alpha `0`.
 - Resampling methods:
   - `nearest`: chooses nearest valid sample.
@@ -92,7 +97,8 @@ features are intentionally unsupported to keep the codebase simple:
   default to chunky.
 - **JPEG-in-TIFF compression** — TIFF compression 7 (JPEG) is not supported.
   JPEG-compressed GeoTIFFs are uncommon; Deflate and LZW are the standard
-  choices for lossless GeoTIFF distribution.
+  choices for lossless GeoTIFF distribution. In particular, files with YCbCr
+  color, which is mostly used with JPEG, are rejected at load time.
 
 If you encounter one of these, convert the file beforehand with GDAL:
 
