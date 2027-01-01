@@ -127,10 +127,16 @@ impl Crs {
         let mut proj = parse(proj_string)?;
         // proj4rs uses a sphere of the semi-major axis for these, but PROJ does not
         let workaround = match proj.projname() {
-            "eqc" => Some(
-                "Reproject the file to another CRS first, e.g. with `gdalwarp -t_srs EPSG:3857` (requires PROJ 9.8 or later)",
-            ),
-            "mill" => Some("If the datum is equivalent to WGS 84, add `+R_A +nadgrids=@null`"),
+            // PROJ older than 9.8 used the same sphere, and a file does not say which
+            // version made it
+            "eqc" => Some(format!(
+                "If the file was made with PROJ older than 9.8 (e.g. by GDAL), use --src-crs \"{} +R={} +nadgrids=@null\". Otherwise, reproject it to another CRS first, e.g. with `gdalwarp -t_srs EPSG:3857` (requires PROJ 9.8 or later)",
+                proj_string.trim_end_matches(" +type=crs"),
+                proj.ellipse_parameters().0,
+            )),
+            "mill" => {
+                Some("If the datum is equivalent to WGS 84, add `+R_A +nadgrids=@null`".to_string())
+            }
             _ => None,
         };
         if let Some(workaround) = workaround
@@ -662,6 +668,27 @@ mod tests {
         ] {
             let e = parse_error(def);
             assert!(e.contains("only on a sphere"), "{def}: {e}");
+        }
+    }
+
+    /// Expected values are from PROJ 9.5.1, which used a sphere.
+    #[test]
+    fn equidistant_cylindrical_error_suggests_crs_for_old_proj() {
+        for (def, merc_x) in [
+            ("EPSG:4087", 1000000.0),
+            (
+                "+proj=eqc +lat_ts=30 +lon_0=10 +datum=WGS84",
+                2267895.446312,
+            ),
+        ] {
+            let e = parse_error(def);
+            let suggested = e.split('"').nth(1).unwrap();
+            let crs = Crs::parse(suggested).unwrap();
+            let (x, y) = crs.to_web_mercator(1000000.0, 6079000.0).unwrap();
+            assert!(
+                (x - merc_x).hypot(y - 7286268.256133) < 1e-3,
+                "{suggested}: got ({x}, {y})"
+            );
         }
     }
 
