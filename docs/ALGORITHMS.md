@@ -136,7 +136,7 @@ Unsigned 8-bit samples are used as they are. Samples of all other types are scal
 - There is only one range for all chunks, files and color bands. A range per chunk or file would be visible as seams, and a range per band would change the hue.
 - By default, it is the minimum and maximum of all files that are not 8-bit. They are decoded completely before rendering, in parallel. Nodata, infinity, fully transparent pixels, alpha and bands that are not rendered (the 5th and later ones, for example) don't count. Nothing is sampled, so the range is exact, unlike the one of `gdal_translate -scale`.
 - `--range MIN,MAX` skips the scan. The result is the same as with `gdal_translate -ot Byte -scale MIN MAX 0 255`.
-- In MinIsWhite files, the minimum of the range becomes 255 and the maximum 0. The range is the same as for other files.
+- In MinIsWhite files, the minimum of the range becomes 255 and the maximum 0.
 - Alpha is scaled from 0 to the value that GDAL uses for opaque: the maximum for 8-bit and 16-bit types and 255 for larger integers. It is 1 for floats, and larger values are clamped. The 2nd band of 2 or the 4th band is alpha only if the file says so (`ExtraSamples`); otherwise, the pixels are opaque.
 
 ## YCbCr Color

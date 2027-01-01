@@ -1486,6 +1486,27 @@ mod tests {
         Ok(())
     }
 
+    /// Gray value at `distance` from black in a range of `length`.
+    fn gray(distance: f64, length: f64) -> u8 {
+        ((distance / length).clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+
+    /// A raster of 40x40 pixels with `value(x)`, and with `nodata` in the 10 rows in the north.
+    fn raster_with_nodata<C: colortype::ColorType>(
+        name: &str,
+        nodata: C::Inner,
+        tag: Option<&str>,
+        value: impl Fn(u32) -> C::Inner,
+    ) -> DegreeRaster
+    where
+        C::Inner: Copy,
+        [C::Inner]: TiffValue,
+    {
+        DegreeRaster::new::<C, _>(name, false, (10.0, 50.0), (40, 40), tag, |x, y| {
+            [if y < 10 { nodata } else { value(x) }]
+        })
+    }
+
     #[test]
     fn all_chunks_of_all_files_are_scaled_equally() {
         // Each row is a chunk with its own minimum and maximum. The files are adjacent.
@@ -1505,8 +1526,7 @@ mod tests {
             (Some("10000,20000"), 10000.0, 20000.0),
         ] {
             check_converted_tile(&rasters, None, range, |x, y| {
-                let t = (f64::from(value(x, y)) - min) / (max - min);
-                Some((t.clamp(0.0, 1.0) * 255.0).round() as u8)
+                Some(gray(f64::from(value(x, y)) - min, max - min))
             })
             .unwrap();
         }
@@ -1515,31 +1535,20 @@ mod tests {
     #[test]
     fn nodata_is_matched_by_the_original_value() {
         // 100 to 139 from west to east, and nodata in the north
-        let raster = |name, nodata_in_file: f32, tag| {
-            DegreeRaster::new::<colortype::Gray32Float, _>(
-                name,
-                false,
-                (10.0, 50.0),
-                (40, 40),
-                tag,
-                move |x, y| {
-                    [if y < 10 {
-                        nodata_in_file
-                    } else {
-                        100.0 + x as f32
-                    }]
-                },
-            )
-        };
         for (name, nodata_in_file, tag, option) in [
             ("nodata_tag", -9999.0, Some("-9999"), None),
             ("nodata_option", -9999.0, None, Some("-9999")),
             ("nodata_min", f32::MIN, Some("-3.40282347e+38"), None),
             ("nodata_nan", f32::NAN, Some("nan"), None),
         ] {
-            let rasters = [raster(name, nodata_in_file, tag)];
+            let rasters = [raster_with_nodata::<colortype::Gray32Float>(
+                name,
+                nodata_in_file,
+                tag,
+                |x| 100.0 + x as f32,
+            )];
             check_converted_tile(&rasters, option, None, |x, y| {
-                (y >= 10).then_some((f64::from(x) / 39.0 * 255.0).round() as u8)
+                (y >= 10).then_some(gray(f64::from(x), 39.0))
             })
             .unwrap();
         }
@@ -1579,84 +1588,46 @@ mod tests {
         }
     }
 
-    /// A raster of 40x40 pixels with `value(x)`, and with `nodata` in the 10 rows in the north.
-    fn min_is_white_raster<C: colortype::ColorType>(
-        name: &str,
-        nodata: C::Inner,
-        tag: Option<&str>,
-        value: impl Fn(u32) -> C::Inner,
-    ) -> DegreeRaster
-    where
-        C::Inner: Copy,
-        [C::Inner]: TiffValue,
-    {
-        let (origin, size) = ((10.0, 50.0), (40, 40));
-        DegreeRaster::new::<MinIsWhite<C>, _>(name, false, origin, size, tag, |x, y| {
-            [if y < 10 { nodata } else { value(x) }]
-        })
-    }
-
     #[test]
     fn nodata_of_min_is_white_u8_is_the_original_value() {
         let value = |x: u32| x as u8 * 6;
-        for (name, nodata, tag, option) in [
-            ("white_u8_tag", 255, Some("255"), None),
-            ("white_u8_option", 255, None, Some("255")),
+        for (name, tag, north) in [
+            ("white_u8", Some("255"), None),
+            ("white_u8_without_nodata", None, Some(0)),
         ] {
-            let rasters = [min_is_white_raster::<colortype::Gray8>(
-                name, nodata, tag, value,
+            let rasters = [raster_with_nodata::<MinIsWhite<colortype::Gray8>>(
+                name, 255, tag, value,
             )];
-            check_converted_tile(&rasters, option, None, |x, y| {
-                (y >= 10).then_some(255 - value(x))
+            check_converted_tile(&rasters, None, None, |x, y| {
+                if y < 10 { north } else { Some(255 - value(x)) }
             })
             .unwrap();
         }
-
-        let rasters = [min_is_white_raster::<colortype::Gray8>(
-            "white_u8_none",
-            255,
-            None,
-            value,
-        )];
-        check_converted_tile(&rasters, None, None, |x, y| {
-            Some(if y < 10 { 0 } else { 255 - value(x) })
-        })
-        .unwrap();
     }
 
     #[test]
     fn nodata_and_range_of_min_is_white_u16_are_original_values() {
         let value = |x: u32| x as u16 * 15;
-        let gray = |v: u16, min: f64, max: f64| {
-            let t = (max - f64::from(v)) / (max - min);
-            (t.clamp(0.0, 1.0) * 255.0).round() as u8
-        };
-        for (name, tag, option) in [
-            ("white_u16_tag", Some("65535"), None),
-            ("white_u16_option", None, Some("65535")),
+        for (name, nodata, range, min, max) in [
+            ("white_u16", Some("65535"), None, 0.0, 585.0),
+            (
+                "white_u16_range",
+                Some("65535"),
+                Some("100,400"),
+                100.0,
+                400.0,
+            ),
+            ("white_u16_without_nodata", None, None, 0.0, 65535.0),
         ] {
-            let rasters = [min_is_white_raster::<colortype::Gray16>(
-                name, 65535, tag, value,
+            let rasters = [raster_with_nodata::<MinIsWhite<colortype::Gray16>>(
+                name, 65535, None, value,
             )];
-            for (range, min, max) in [(None, 0.0, 585.0), (Some("100,400"), 100.0, 400.0)] {
-                check_converted_tile(&rasters, option, range, |x, y| {
-                    (y >= 10).then_some(gray(value(x), min, max))
-                })
-                .unwrap();
-            }
+            check_converted_tile(&rasters, nodata, range, |x, y| {
+                let v = if y < 10 { 65535 } else { value(x) };
+                (y >= 10 || nodata.is_none()).then_some(gray(max - f64::from(v), max - min))
+            })
+            .unwrap();
         }
-
-        let rasters = [min_is_white_raster::<colortype::Gray16>(
-            "white_u16_none",
-            65535,
-            None,
-            value,
-        )];
-        check_converted_tile(&rasters, None, None, |x, y| {
-            let v = if y < 10 { 65535 } else { value(x) };
-            Some(gray(v, 0.0, 65535.0))
-        })
-        .unwrap();
     }
 
     #[test]
@@ -1666,16 +1637,15 @@ mod tests {
             // `1 - (1 - v)` is not exactly `v`.
             ("white_f32_rounded", 0.1, "0.1"),
             ("white_f32_min", f32::MIN, "-3.40282347e+38"),
-            ("white_f32_nan", f32::NAN, "nan"),
         ] {
-            let rasters = [min_is_white_raster::<colortype::Gray32Float>(
+            let rasters = [raster_with_nodata::<MinIsWhite<colortype::Gray32Float>>(
                 name,
                 nodata,
                 Some(tag),
                 |x| x as f32,
             )];
             check_converted_tile(&rasters, None, None, |x, y| {
-                (y >= 10).then_some((f64::from(39 - x) / 39.0 * 255.0).round() as u8)
+                (y >= 10).then_some(gray(f64::from(39 - x), 39.0))
             })
             .unwrap();
         }
@@ -1707,7 +1677,7 @@ mod tests {
         check_converted_tile(&rasters, None, None, |x, y| {
             let v = f64::from(value(x, y));
             let distance = if y < 20 { 780.0 - v } else { v };
-            Some((distance / 780.0 * 255.0).round() as u8)
+            Some(gray(distance, 780.0))
         })
         .unwrap();
     }

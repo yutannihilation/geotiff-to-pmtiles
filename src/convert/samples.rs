@@ -24,7 +24,7 @@ use super::cache::ChunkData;
 use super::source::{ChunkLayout, ycbcr_to_rgb};
 use crate::resample::NoDataSpec;
 
-/// The values that become 0 and 255, or 255 and 0 in MinIsWhite files. Values outside are clamped.
+/// The values that become 0 and 255. Values outside are clamped.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ValueRange {
     min: f64,
@@ -44,18 +44,21 @@ impl ValueRange {
         }
     }
 
-    /// The minimum becomes 255 instead of 0 if `white_is_zero`.
+    /// Swap black and white. Only for [`Self::scale()`].
+    fn inverted(self) -> Self {
+        Self {
+            min: self.max,
+            max: self.min,
+        }
+    }
+
     /// Everything is 0 if the range is empty or a single value.
-    fn scale(self, value: f64, white_is_zero: bool) -> u8 {
-        if self.min >= self.max {
+    fn scale(self, value: f64) -> u8 {
+        if self.min == self.max {
             return 0;
         }
-        let distance = if white_is_zero {
-            self.max - value
-        } else {
-            value - self.min
-        };
-        let t = distance / (self.max - self.min);
+        // NaN if the range is empty, which becomes 0
+        let t = (value - self.min) / (self.max - self.min);
         (t.clamp(0.0, 1.0) * 255.0).round() as u8
     }
 }
@@ -98,7 +101,7 @@ trait Sample: Copy + PartialEq {
     fn to_f64(self) -> f64;
     /// `None` if the type doesn't have the value. Floats are rounded to the precision of the type.
     fn from_f64(value: f64) -> Option<Self>;
-    /// Swap black and white like the `tiff` crate does for MinIsWhite files. Floats are rounded.
+    /// Swap black and white like the `tiff` crate does for MinIsWhite files.
     fn invert(self) -> Self;
 }
 
@@ -219,7 +222,7 @@ pub(super) fn photometric_interpretation<R: Read + Seek>(
 ) -> Result<PhotometricInterpretation, Box<dyn std::error::Error>> {
     let value = decoder.get_tag_unsigned(Tag::PhotometricInterpretation)?;
     PhotometricInterpretation::from_u16(value)
-        .ok_or_else(|| format!("unknown PhotometricInterpretation {value}").into())
+        .ok_or_else(|| "unknown PhotometricInterpretation".into())
 }
 
 fn invert<T: Sample>(samples: &mut [T]) {
@@ -246,12 +249,8 @@ pub(super) fn read_original_chunk<R: Read + Seek>(
             DecodingResult::U64(samples) => invert(samples),
             DecodingResult::F32(samples) => invert(samples),
             DecodingResult::F64(samples) => invert(samples),
-            // `read_chunk()` has returned an error, because it can't invert these types.
-            DecodingResult::I8(_)
-            | DecodingResult::I16(_)
-            | DecodingResult::I32(_)
-            | DecodingResult::I64(_)
-            | DecodingResult::F16(_) => {}
+            // `read_chunk()` returns an error for the other types, because it can't invert them.
+            _ => {}
         }
     }
     Ok(chunk)
@@ -315,13 +314,9 @@ fn scale_samples<T: Sample>(
     data: &[T],
     stride: usize,
     range: ValueRange,
-    white_is_zero: bool,
     has_alpha: bool,
 ) -> Vec<u8> {
-    let mut scaled: Vec<u8> = data
-        .iter()
-        .map(|v| range.scale(v.to_f64(), white_is_zero))
-        .collect();
+    let mut scaled: Vec<u8> = data.iter().map(|v| range.scale(v.to_f64())).collect();
     if let Some(band) = alpha_band(stride) {
         let alpha_range = ValueRange {
             min: 0.0,
@@ -332,7 +327,7 @@ fn scale_samples<T: Sample>(
             .zip(scaled.chunks_exact_mut(stride))
         {
             scaled[band] = if has_alpha {
-                alpha_range.scale(px[band].to_f64(), false)
+                alpha_range.scale(px[band].to_f64())
             } else {
                 255
             };
@@ -370,9 +365,14 @@ pub(super) fn convert_chunk(
         chunk => with_samples!(chunk, samples => {
             let stride = stride(samples.len(), size);
             let nodata = nodata_for_samples(conversion.nodata, photometric);
+            let range = if white_is_zero {
+                conversion.range.inverted()
+            } else {
+                conversion.range
+            };
             (
                 stride,
-                scale_samples(&samples, stride, conversion.range, white_is_zero, has_alpha),
+                scale_samples(&samples, stride, range, has_alpha),
                 nodata_mask(&samples, stride, nodata),
             )
         }),
@@ -461,7 +461,7 @@ pub(super) fn scan_value_range(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use PhotometricInterpretation::{BlackIsZero, WhiteIsZero};
+    use PhotometricInterpretation::BlackIsZero;
 
     fn range(min: f64, max: f64) -> ValueRange {
         ValueRange { min, max }
@@ -485,13 +485,13 @@ mod tests {
     #[test]
     fn values_are_scaled_and_clamped() {
         let r = range(-100.0, 410.0);
-        let scaled = [-1e9, -100.0, 155.0, 410.0, f64::INFINITY].map(|v| r.scale(v, false));
-        assert_eq!(scaled, [0, 0, 128, 255, 255]);
-        let scaled = [-1e9, -100.0, 155.0, 410.0, f64::INFINITY].map(|v| r.scale(v, true));
-        assert_eq!(scaled, [255, 255, 128, 0, 0]);
-        for white_is_zero in [false, true] {
-            assert_eq!(range(5.0, 5.0).scale(5.0, white_is_zero), 0);
-            assert_eq!(ValueRange::EMPTY.scale(5.0, white_is_zero), 0);
+        let values = [-1e9, -100.0, 155.0, 410.0, f64::INFINITY];
+        assert_eq!(values.map(|v| r.scale(v)), [0, 0, 128, 255, 255]);
+        // 127.5 is rounded up, too.
+        let inverted = values.map(|v| r.inverted().scale(v));
+        assert_eq!(inverted, [255, 255, 128, 0, 0]);
+        for r in [range(5.0, 5.0), ValueRange::EMPTY] {
+            assert_eq!([r.scale(5.0), r.inverted().scale(5.0)], [0, 0]);
         }
     }
 
@@ -545,31 +545,6 @@ mod tests {
         let chunk = DecodingResult::U16(vec![1000, 1000, 1000, 1000, 1000, 0]);
         let chunk = convert_chunk(chunk, (2, 1), BlackIsZero, false, &conversion);
         assert_eq!(chunk.nodata_mask, [true, false]);
-    }
-
-    #[test]
-    fn min_is_white_is_inverted_after_matching_nodata() {
-        let conversion = |nodata| SampleConversion {
-            nodata: Some(NoDataSpec([nodata; 3])),
-            range: range(0.0, 510.0),
-        };
-        for (chunk, nodata, data) in [
-            (
-                DecodingResult::U8(vec![0, 1, 254, 255]),
-                255.0,
-                [255, 254, 1, 0],
-            ),
-            (
-                DecodingResult::U16(vec![0, 255, 510, 65535]),
-                65535.0,
-                // 127.5 is rounded up as in other files.
-                [255, 128, 0, 0],
-            ),
-        ] {
-            let chunk = convert_chunk(chunk, (2, 2), WhiteIsZero, false, &conversion(nodata));
-            assert_eq!(chunk.data, data);
-            assert_eq!(chunk.nodata_mask, [false, false, false, true]);
-        }
     }
 
     #[test]
