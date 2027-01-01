@@ -26,24 +26,17 @@ fn source_corners_merc_from_dims(
     width: usize,
     height: usize,
 ) -> Result<[Pt; 4], Box<dyn std::error::Error>> {
-    // Corner coordinates in raster pixel space, adjusted for pixel-is-point/pixel-is-area offset.
+    // Corner coordinates in raster pixel space, half a pixel away from the pixel centers.
+    let (left, top) = (-0.5, -0.5);
+    let (right, bottom) = (width as f64 - 0.5, height as f64 - 0.5);
     let corners_px = [
+        Pt { x: left, y: top },
+        Pt { x: right, y: top },
         Pt {
-            x: georef.raster_offset,
-            y: georef.raster_offset,
+            x: right,
+            y: bottom,
         },
-        Pt {
-            x: width as f64 + georef.raster_offset,
-            y: georef.raster_offset,
-        },
-        Pt {
-            x: width as f64 + georef.raster_offset,
-            y: height as f64 + georef.raster_offset,
-        },
-        Pt {
-            x: georef.raster_offset,
-            y: height as f64 + georef.raster_offset,
-        },
+        Pt { x: left, y: bottom },
     ];
     let corners_src = corners_px.map(|p| georef.forward.apply(p));
     // Reproject source CRS -> Web Mercator so tile covering math is done in one common space.
@@ -209,17 +202,17 @@ fn read_georef_from_decoder<R: std::io::Read + std::io::Seek>(
         );
     };
 
-    // RasterType=PixelIsPoint (or world-file semantics) is modeled via half-pixel shift.
-    let raster_offset = if used_tfw || raster_type == Some(2) {
-        -0.5
+    // Integers are pixel centers for PixelIsPoint and world files, but pixel corners for
+    // PixelIsArea.
+    let forward = if used_tfw || raster_type == Some(2) {
+        forward
     } else {
-        0.0
+        forward.corner_to_center()
     };
 
     Ok(Georef {
         source_crs,
         forward,
-        raster_offset,
     })
 }
 
@@ -343,7 +336,6 @@ mod tests {
                 scale_x: 0.0005,
                 scale_y: 0.0005,
             },
-            raster_offset: 0.0,
         }
     }
 
@@ -442,7 +434,6 @@ mod tests {
                 scale_x: 100.0,
                 scale_y: 100.0,
             },
-            raster_offset: 0.0,
         }
     }
 
