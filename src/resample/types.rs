@@ -437,6 +437,19 @@ pub(crate) struct TileBounds {
     pub(crate) ll: Pt,
 }
 
+impl TileBounds {
+    /// The same tile moved along x. The result can be outside of the world.
+    pub(crate) fn shifted_x(&self, dx: f64) -> Self {
+        let shift = |p: Pt| Pt { x: p.x + dx, ..p };
+        Self {
+            ul: shift(self.ul),
+            ur: shift(self.ur),
+            lr: shift(self.lr),
+            ll: shift(self.ll),
+        }
+    }
+}
+
 pub(crate) fn tile_bounds_webmerc(z: u8, x: u32, y: u32) -> TileBounds {
     let n = (1_u32 << z) as f64;
     let tile_size = (2.0 * ORIGIN_SHIFT) / n;

@@ -27,6 +27,15 @@ CRS is read from `GeoKeyDirectoryTag`; when missing, `--src-crs` is required.
 - Minimum/base zoom is chosen so one tile edge is at least the largest side of the source union extent.
 - This yields 1–4 base tiles in most cases.
 - For `convert`, default range is `min_zoom..=min_zoom+3` unless overridden.
+- Longitudes of a source can be outside of ±180° (e.g. 0° to 360°). Its bounds are split at
+  the antimeridians, and each part is moved by a multiple of 360° to where the tiles are.
+  To render a tile, its bounds are moved back. A tile that needs several parts (e.g. the one
+  with the seam of a 0° to 360° raster) gets a mapping for each, as if they were different sources.
+- An excess of half a pixel or less is not a part of its own.
+- The base zoom is chosen from the extent before the split, so a small raster across the
+  antimeridian doesn't start at z0.
+- The bounds in the PMTiles header can't cross the antimeridian. They are -180° to 180° if a
+  source does.
 
 ## Tile → Source Mapping
 
