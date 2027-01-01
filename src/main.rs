@@ -16,6 +16,7 @@ fn main() -> ExitCode {
         convert::ConvertOptions {
             src_crs: cli.src_crs.as_deref(),
             nodata: cli.nodata.as_deref(),
+            range: cli.range,
             min_zoom: cli.min_zoom,
             max_zoom: cli.max_zoom,
             resampling: cli.resampling,

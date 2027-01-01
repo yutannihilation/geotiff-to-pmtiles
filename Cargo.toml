@@ -24,6 +24,7 @@ ravif = "0.13.0"
 rgb = { version = "0.8.52", features = ["bytemuck"] }
 rayon = "1.12.0"
 glob = "0.3.2"
+half = "2.4.1" # must be the same major version as the one of tiff
 image-webp = "0.2.5"
 
 [package.metadata.release]

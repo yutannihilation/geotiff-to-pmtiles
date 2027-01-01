@@ -1,10 +1,11 @@
 use std::io::{Read, Seek};
 
 use tiff::ColorType;
-use tiff::decoder::{Decoder, DecodingResult, ifd};
+use tiff::decoder::{Decoder, ifd};
 use tiff::tags::Tag;
 
-use super::cache::{ChunkKey, ChunkMap};
+use super::cache::{ChunkKey, ChunkMap, PixelRow};
+use super::samples::SampleFormat;
 
 pub(super) const TAG_YCBCR_COEFFICIENTS: Tag = Tag::Unknown(529);
 
@@ -45,60 +46,10 @@ impl ChunkLayout {
     }
 }
 
-/// Convert a `tiff::decoder::DecodingResult` to `Vec<u8>`.
-///
-/// For U8 data this is a passthrough. For wider/signed/float types, a two-pass
-/// min/max normalization maps the actual data range to [0, 255].
-pub(crate) fn normalize_decoding_result(result: DecodingResult) -> Vec<u8> {
-    match result {
-        DecodingResult::U8(v) => v,
-        DecodingResult::U16(v) => normalize_slice(&v, |x| *x as f64),
-        DecodingResult::U32(v) => normalize_slice(&v, |x| *x as f64),
-        DecodingResult::U64(v) => normalize_slice(&v, |x| *x as f64),
-        DecodingResult::I8(v) => normalize_slice(&v, |x| *x as f64),
-        DecodingResult::I16(v) => normalize_slice(&v, |x| *x as f64),
-        DecodingResult::I32(v) => normalize_slice(&v, |x| *x as f64),
-        DecodingResult::I64(v) => normalize_slice(&v, |x| *x as f64),
-        DecodingResult::F32(v) => normalize_slice(&v, |x| *x as f64),
-        DecodingResult::F16(v) => normalize_slice(&v, |x| f64::from(f32::from(*x))),
-        DecodingResult::F64(v) => normalize_slice(&v, |x| *x),
-    }
-}
-
-/// Two-pass min/max normalization to [0, 255].
-fn normalize_slice<T>(data: &[T], to_f64: impl Fn(&T) -> f64) -> Vec<u8> {
-    if data.is_empty() {
-        return Vec::new();
-    }
-
-    // Pass 1: find actual data range
-    let mut min = f64::INFINITY;
-    let mut max = f64::NEG_INFINITY;
-    for v in data {
-        let n = to_f64(v);
-        if n.is_finite() {
-            min = min.min(n);
-            max = max.max(n);
-        }
-    }
-
-    let range = if min.is_finite() && max.is_finite() {
-        max - min
-    } else {
-        0.0
-    };
-
-    if range.abs() < f64::EPSILON {
-        return vec![0; data.len()];
-    }
-
-    // Pass 2: normalize
-    data.iter()
-        .map(|v| {
-            let t = ((to_f64(v) - min) / range).clamp(0.0, 1.0);
-            (t * 255.0).round() as u8
-        })
-        .collect()
+/// What is needed to read an input file with a decoder of the `DecoderPool`.
+pub(super) struct SourceFile {
+    pub(super) layout: ChunkLayout,
+    pub(super) format: SampleFormat,
 }
 
 /// Return an error if the image is YCbCr of a kind that [`ycbcr_to_rgb()`] can't convert.
@@ -199,31 +150,16 @@ impl ChunkedTiffSampler {
     }
 }
 
-/// Convert the samples of a pixel (gray or RGB, with or without alpha) to RGBA.
-#[inline(always)]
-pub(super) fn to_rgba(px: &[u8]) -> [u8; 4] {
-    match *px {
-        [] => [0; 4],
-        [g] => [g, g, g, 255],
-        [g, a] => [g, g, g, a],
-        [r, g, b] => [r, g, b, 255],
-        [r, g, b, a, ..] => [r, g, b, a],
-    }
-}
-
 /// Consecutive pixels of a row that lie in the same chunk.
 pub(super) struct RowSegment<'a> {
     /// Position of the first pixel in the source.
     pub(super) x: isize,
     pub(super) y: isize,
-    /// Samples per pixel.
-    pub(super) stride: usize,
-    /// Samples of all pixels.
-    pub(super) data: &'a [u8],
+    pub(super) pixels: PixelRow<'a>,
 }
 
 impl SourceSampler {
-    /// Sample a pixel using pre-loaded chunk data from the batch map.
+    /// Sample a pixel using pre-loaded chunk data from the batch map. `None` if it is nodata.
     pub(super) fn sample_pixel_opt(
         &self,
         source_idx: usize,
@@ -236,12 +172,12 @@ impl SourceSampler {
             source_idx,
             chunk_idx,
         })?;
-        let px = chunk.row(lx, ly, 1);
-        (!px.is_empty()).then(|| to_rgba(px))
+        let (_, px) = chunk.row(lx, ly, 1).valid_pixels().next()?;
+        Some(px)
     }
 
     /// Call `f` for the pixels in a box, whose bounds are inclusive, one row of one chunk at a
-    /// time. Each chunk is looked up only once.
+    /// time, including nodata. Each chunk is looked up only once.
     ///
     /// Out-of-bounds pixels and pixels of chunks missing from `chunk_map` are skipped.
     #[inline(always)]
@@ -274,14 +210,9 @@ impl SourceSampler {
                 };
                 if let Some(chunk) = chunk_map.get(&key) {
                     for (row, y) in (ly..).zip(y..next_y) {
-                        let data = chunk.row(lx, row, (next_x - x) as usize);
-                        if !data.is_empty() {
-                            f(RowSegment {
-                                x,
-                                y,
-                                stride: chunk.stride,
-                                data,
-                            });
+                        let pixels = chunk.row(lx, row, (next_x - x) as usize);
+                        if !pixels.is_empty() {
+                            f(RowSegment { x, y, pixels });
                         }
                     }
                 }
@@ -298,9 +229,11 @@ pub(super) mod tests {
     use crate::convert::cache::ChunkData;
 
     /// One 5x4 source split into 2x2 chunks, with the first `stride` samples of each pixel.
+    /// The pixels at `nodata` are nodata.
     pub(in crate::convert) fn source_from_pixels<const N: usize>(
         stride: usize,
         pixel: impl Fn(usize, usize) -> [u8; N],
+        nodata: &[(usize, usize)],
     ) -> (Vec<SourceSampler>, ChunkMap) {
         let (width, height, chunk) = (5usize, 4usize, 2usize);
         let chunks_across = width.div_ceil(chunk);
@@ -311,11 +244,16 @@ pub(super) mod tests {
                 let cw = chunk.min(width - cx * chunk);
                 let ch = chunk.min(height - cy * chunk);
                 let mut data = Vec::new();
+                let mut nodata_mask = Vec::new();
                 for ly in 0..ch {
                     for lx in 0..cw {
                         let (x, y) = (cx * chunk + lx, cy * chunk + ly);
                         data.extend_from_slice(&pixel(x, y)[..stride]);
+                        nodata_mask.push(nodata.contains(&(x, y)));
                     }
+                }
+                if !nodata_mask.contains(&true) {
+                    nodata_mask.clear();
                 }
                 let key = ChunkKey {
                     source_idx: 0,
@@ -325,6 +263,7 @@ pub(super) mod tests {
                     width: cw,
                     stride,
                     data,
+                    nodata_mask,
                 };
                 chunk_map.extend([(key, chunk)]);
             }
@@ -341,8 +280,8 @@ pub(super) mod tests {
     }
 
     /// A gray source whose pixels are `10 * y + x`.
-    fn sampler() -> (SourceSampler, ChunkMap) {
-        let (mut samplers, chunk_map) = source_from_pixels(1, |x, y| [(10 * y + x) as u8]);
+    fn sampler(nodata: &[(usize, usize)]) -> (SourceSampler, ChunkMap) {
+        let (mut samplers, chunk_map) = source_from_pixels(1, |x, y| [(10 * y + x) as u8], nodata);
         (samplers.remove(0), chunk_map)
     }
 
@@ -353,12 +292,11 @@ pub(super) mod tests {
     ) -> Vec<u8> {
         let mut pixels = Vec::new();
         sampler.for_each_row_segment(0, x_range, y_range, chunk_map, |segment| {
-            assert_eq!(
-                isize::from(segment.data[0]),
-                10 * segment.y + segment.x,
-                "the position is wrong"
-            );
-            pixels.extend_from_slice(segment.data);
+            for (i, [value, ..]) in segment.pixels.valid_pixels() {
+                let expected = 10 * segment.y + segment.x + i as isize;
+                assert_eq!(isize::from(value), expected, "the position is wrong");
+                pixels.push(value);
+            }
         });
         pixels.sort_unstable();
         pixels
@@ -366,7 +304,7 @@ pub(super) mod tests {
 
     #[test]
     fn row_segments_cover_each_pixel_of_the_box_once() {
-        let source = sampler();
+        let source = sampler(&[]);
         for (x_min, x_max) in (-2..7).flat_map(|min| (min..7).map(move |max| (min, max))) {
             for (y_min, y_max) in (-2..6).flat_map(|min| (min..6).map(move |max| (min, max))) {
                 let expected: Vec<u8> = (0..4_u8)
@@ -384,7 +322,7 @@ pub(super) mod tests {
 
     #[test]
     fn missing_pixels_are_skipped() {
-        let (sampler, mut chunk_map) = sampler();
+        let (sampler, mut chunk_map) = sampler(&[(4, 0), (0, 2), (3, 2)]);
         // Without the chunk in the middle of the upper row
         chunk_map.retain(|key| key.chunk_idx != 1);
         // Too short, as for images with less than a byte per sample
@@ -396,16 +334,18 @@ pub(super) mod tests {
             width: 2,
             stride: 1,
             data: vec![0],
+            nodata_mask: Vec::new(),
         };
         chunk_map.extend([(key, short)]);
 
         assert_eq!(sampler.sample_pixel_opt(0, 2, 0, &chunk_map), None);
         assert_eq!(sampler.sample_pixel_opt(0, 1, 0, &chunk_map), None);
+        assert_eq!(sampler.sample_pixel_opt(0, 3, 2, &chunk_map), None);
         assert_eq!(
             sampler.sample_pixel_opt(0, 4, 1, &chunk_map),
             Some([14, 14, 14, 255])
         );
         let pixels = pixels_in_box(&(sampler, chunk_map), (0, 4), (0, 2));
-        assert_eq!(pixels, [0, 4, 14, 20, 21, 22, 23, 24]);
+        assert_eq!(pixels, [0, 14, 21, 22, 24]);
     }
 }

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use super::Crs;
 
@@ -226,20 +227,38 @@ impl GeoTransform {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum NoDataSpec {
-    Gray(u8),
-    Rgb(u8, u8, u8),
+/// A nodata value as it is written in a tag or on the command line.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NoDataValue {
+    pub(crate) float: f64,
+    /// `None` if it is not an integer. `float` is not exact for large 64-bit integers.
+    pub(crate) integer: Option<i128>,
 }
 
-impl NoDataSpec {
-    pub(crate) fn is_nodata(self, rgba: [u8; 4]) -> bool {
-        match self {
-            NoDataSpec::Gray(v) => rgba[0] == v && rgba[1] == v && rgba[2] == v,
-            NoDataSpec::Rgb(r, g, b) => rgba[0] == r && rgba[1] == g && rgba[2] == b,
+impl From<f64> for NoDataValue {
+    fn from(float: f64) -> Self {
+        Self {
+            float,
+            integer: (float.fract() == 0.0).then_some(float as i128),
         }
     }
 }
+
+impl FromStr for NoDataValue {
+    type Err = std::num::ParseFloatError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let value = Self::from(s.parse::<f64>()?);
+        Ok(Self {
+            integer: s.parse().ok().or(value.integer),
+            ..value
+        })
+    }
+}
+
+/// Values of a nodata pixel in RGB, as they are in the input file. Gray is R = G = B.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NoDataSpec(pub(crate) [NoDataValue; 3]);
 
 pub(crate) struct Georef {
     pub(crate) source_crs: Crs,
@@ -704,14 +723,6 @@ mod tests {
             scale_y: 1.0,
         };
         assert!(t.invert().is_err());
-    }
-
-    #[test]
-    fn nodata_detection_matches_gray_and_rgb() {
-        assert!(NoDataSpec::Gray(7).is_nodata([7, 7, 7, 255]));
-        assert!(!NoDataSpec::Gray(7).is_nodata([7, 8, 7, 255]));
-        assert!(NoDataSpec::Rgb(1, 2, 3).is_nodata([1, 2, 3, 0]));
-        assert!(!NoDataSpec::Rgb(1, 2, 3).is_nodata([1, 2, 4, 0]));
     }
 
     #[test]
