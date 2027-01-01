@@ -1,10 +1,12 @@
 //! Conversion of decoded samples to 8 bits.
 //!
-//! 8-bit samples are used as they are. Samples of all other types are scaled linearly from one
-//! [`ValueRange`] to 0-255. It has to be the same for all chunks of all sources. Otherwise, there
-//! would be seams between them.
+//! Unsigned 8-bit samples are used as they are. Samples of all other types are scaled linearly
+//! from one [`ValueRange`] to 0-255. It has to be the same for all chunks of all sources.
+//! Otherwise, there would be seams between them.
 //!
 //! Nodata is matched before scaling, because different values can have the same 8-bit value.
+//!
+//! For all types, pixels are opaque if the band that is rendered as alpha is something else.
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
@@ -196,7 +198,10 @@ fn alpha_band(stride: usize) -> Option<usize> {
 }
 
 /// Whether [`alpha_band()`] is really alpha. In a multi-band TIFF, it can be anything,
-/// e.g. near infrared.
+/// e.g. near infrared. Like in GDAL, it is not alpha if the `ExtraSamples` tag is missing.
+///
+/// RGB with a 4th band is different: the `tiff` crate drops the band if the tag says that it is
+/// not alpha, and returns RGBA if the tag is missing.
 pub(super) fn has_alpha<R: Read + Seek>(decoder: &mut Decoder<R>) -> bool {
     match decoder.colortype() {
         Ok(ColorType::RGBA(_)) => true,
@@ -241,7 +246,7 @@ fn scale_samples<T: Sample>(
     has_alpha: bool,
 ) -> Vec<u8> {
     let mut scaled: Vec<u8> = data.iter().map(|v| range.scale(v.to_f64())).collect();
-    if let Some(band) = alpha_band(stride) {
+    if has_alpha && let Some(band) = alpha_band(stride) {
         let alpha_range = ValueRange {
             min: 0.0,
             max: T::OPAQUE,
@@ -250,17 +255,13 @@ fn scale_samples<T: Sample>(
             .chunks_exact(stride)
             .zip(scaled.chunks_exact_mut(stride))
         {
-            scaled[band] = if has_alpha {
-                alpha_range.scale(px[band].to_f64())
-            } else {
-                255
-            };
+            scaled[band] = alpha_range.scale(px[band].to_f64());
         }
     }
     scaled
 }
 
-/// Convert a decoded chunk of `size` pixels. `has_alpha` is not used for 8-bit samples.
+/// Convert a decoded chunk of `size` pixels. See [`has_alpha()`] for `has_alpha`.
 pub(super) fn convert_chunk(
     chunk: DecodingResult,
     size: (usize, usize),
@@ -268,7 +269,7 @@ pub(super) fn convert_chunk(
     has_alpha: bool,
     conversion: &SampleConversion,
 ) -> ChunkData {
-    let (stride, data, nodata_mask) = match chunk {
+    let (stride, mut data, nodata_mask) = match chunk {
         DecodingResult::U8(mut data) => {
             if is_ycbcr {
                 ycbcr_to_rgb(&mut data);
@@ -290,6 +291,11 @@ pub(super) fn convert_chunk(
             )
         }),
     };
+    if !has_alpha && let Some(band) = alpha_band(stride) {
+        for px in data.chunks_exact_mut(stride) {
+            px[band] = 255;
+        }
+    }
     ChunkData {
         width: size.0,
         height: size.1,
@@ -473,9 +479,30 @@ mod tests {
         };
         let data = vec![1, 2, 3, 4, 5, 6, 7, 8];
         let chunk = DecodingResult::U8(data.clone());
-        let chunk = convert_chunk(chunk, (2, 1), false, false, &conversion);
+        let chunk = convert_chunk(chunk, (2, 1), false, true, &conversion);
         assert_eq!((chunk.stride, chunk.data), (4, data));
         assert!(chunk.nodata_mask.is_empty());
+    }
+
+    #[test]
+    fn u8_is_opaque_without_alpha() {
+        let conversion = SampleConversion {
+            nodata: Some(NoDataSpec([1.0; 3])),
+            range: ValueRange::EMPTY,
+        };
+        for (stride, expected) in [
+            (1, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+            (2, [1, 255, 3, 255, 5, 255, 7, 255, 9, 255]),
+            (5, [1, 2, 3, 255, 5, 6, 7, 8, 255, 10]),
+        ] {
+            let size = (10 / stride, 1);
+            let chunk = DecodingResult::U8((1..=10).collect());
+            let chunk = convert_chunk(chunk, size, false, false, &conversion);
+            assert_eq!((chunk.stride, &chunk.data[..]), (stride, &expected[..]));
+            // Nodata depends only on the colors.
+            assert_eq!(chunk.nodata_mask[0], stride < 3);
+            assert!(!chunk.nodata_mask[1..].contains(&true));
+        }
     }
 
     #[test]
@@ -529,6 +556,17 @@ mod tests {
     #[test]
     fn alpha_is_detected_from_extra_samples() {
         use tiff::encoder::{TiffEncoder, colortype};
+        use tiff::tags::Type;
+
+        let gray_tiff = |extra_samples: &[ExtraSamples]| {
+            let mut file = std::io::Cursor::new(Vec::new());
+            let mut encoder = TiffEncoder::new(&mut file).unwrap();
+            let mut image = encoder.new_image::<colortype::Gray16>(1, 1).unwrap();
+            image.extra_samples(extra_samples).unwrap();
+            image.write_data(&vec![0; 1 + extra_samples.len()]).unwrap();
+            file.into_inner()
+        };
+        let has_alpha = |file| has_alpha(&mut Decoder::new(std::io::Cursor::new(file)).unwrap());
 
         for (extra_samples, expected) in [
             (&[ExtraSamples::UnassociatedAlpha][..], true),
@@ -545,14 +583,18 @@ mod tests {
                 true,
             ),
         ] {
-            let mut file = std::io::Cursor::new(Vec::new());
-            let mut encoder = TiffEncoder::new(&mut file).unwrap();
-            let mut image = encoder.new_image::<colortype::Gray16>(1, 1).unwrap();
-            image.extra_samples(extra_samples).unwrap();
-            image.write_data(&vec![0; 1 + extra_samples.len()]).unwrap();
-            file.set_position(0);
-            let mut decoder = Decoder::new(file).unwrap();
-            assert_eq!(has_alpha(&mut decoder), expected, "{extra_samples:?}");
+            let file = gray_tiff(extra_samples);
+            assert_eq!(has_alpha(file), expected, "{extra_samples:?}");
         }
+
+        // The encoder can't leave out the tag, so replace it with an unrelated one.
+        let mut file = gray_tiff(&[ExtraSamples::UnassociatedAlpha]);
+        let entry = [Tag::ExtraSamples.to_u16(), Type::SHORT.to_u16()].map(u16::to_ne_bytes);
+        let at = file
+            .windows(4)
+            .position(|bytes| bytes == entry.as_flattened())
+            .unwrap();
+        file[at..at + 2].copy_from_slice(&(Tag::ExtraSamples.to_u16() - 1).to_ne_bytes());
+        assert!(!has_alpha(file));
     }
 }

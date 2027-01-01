@@ -26,7 +26,8 @@
 
 - Inputs that are not 8-bit no longer have visible seams between TIFF tiles or strips, and between input files.
 - Nodata values that don't fit 8 bits (e.g. `-9999`, `65535` or `nan`) are now supported, and no longer affect the colors of other pixels. NaN is always transparent.
-- An alpha band that is not 8-bit is no longer scaled together with the colors. In multi-band files that are not 8-bit, a band that is not tagged as alpha (e.g. near infrared) no longer makes pixels transparent.
+- An alpha band that is not 8-bit is no longer scaled together with the colors.
+- In multi-band files, a band that is not tagged as alpha in `ExtraSamples` (e.g. near infrared, or K in CMYK) no longer makes pixels transparent. Previously, the 2nd of 2 bands or the 4th band was always used as alpha. This changes the output of such files, including those without the `ExtraSamples` tag. RGB files are not affected. If the band is alpha, tag it first, e.g. with `gdal_translate -colorinterp_4 alpha`.
 - PixelIsArea rasters, i.e. most GeoTIFFs, are no longer shifted by half a source pixel to the upper left (north-west). This changes the output of nearly all inputs. PixelIsPoint rasters and inputs georeferenced with a world file were already placed correctly.
 - `--resampling nearest` no longer leaves a transparent line where output pixels are exactly on an edge of the raster, e.g. at 180°W or 180°E for a global raster.
 - Reprojection accuracy: the tile → source pixel mapping is now an adaptively refined bilinear grid instead of a 4-corner interpolation. Corner-only mapping was off by about 1 output pixel at z8, 4 px at z6 and 15–25 px at z4; the error is now kept at about 0.125 output pixels. Tiles at fine zoom levels are unchanged.

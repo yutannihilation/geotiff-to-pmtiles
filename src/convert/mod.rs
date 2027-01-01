@@ -785,7 +785,7 @@ mod tests {
     use super::*;
     use crate::resample::{Crs, GeoTransform, Pt, WORLD_WIDTH};
     use tiff::encoder::{Rational, TiffEncoder, TiffValue, colortype};
-    use tiff::tags::Tag;
+    use tiff::tags::{ExtraSamples, Tag};
 
     /// 1° of longitude in Web Mercator metres.
     const DEGREE: f64 = WORLD_WIDTH / 360.0;
@@ -1239,6 +1239,49 @@ mod tests {
                 assert!(is_close, "tile {i}: {px:?} != {expected:?}");
             }
         }
+    }
+
+    #[test]
+    fn read_chunks_uses_only_alpha_as_alpha() {
+        use ExtraSamples::{AssociatedAlpha, UnassociatedAlpha, Unspecified};
+
+        /// Write a u8 TIFF with two pixels and read it.
+        fn read<C: colortype::ColorType<Inner = u8>>(
+            extra_samples: &[ExtraSamples],
+            data: &[u8],
+        ) -> Vec<u8> {
+            let path = temp_tiff_path("alpha");
+            let mut encoder = TiffEncoder::new(File::create(&path).unwrap()).unwrap();
+            let mut image = encoder.new_image::<C>(2, 1).unwrap();
+            if !extra_samples.is_empty() {
+                image.extra_samples(extra_samples).unwrap();
+            }
+            image.write_data(data).unwrap();
+            let chunks = read_all_chunks(path.clone());
+            std::fs::remove_file(path).unwrap();
+            chunks[0].data.clone()
+        }
+
+        let two_bands = [10, 20, 30, 40];
+        let four_bands = [10, 20, 30, 40, 50, 60, 70, 80];
+
+        // Bands that are not alpha
+        let data = read::<colortype::Gray8>(&[Unspecified], &two_bands);
+        assert_eq!(data, [10, 255, 30, 255]);
+        let data = read::<colortype::Gray8>(&[Unspecified; 3], &four_bands);
+        assert_eq!(data, [10, 20, 30, 255, 50, 60, 70, 255]);
+
+        // Alpha is used as it is.
+        for alpha in [AssociatedAlpha, UnassociatedAlpha] {
+            let data = read::<colortype::Gray8>(&[alpha], &two_bands);
+            assert_eq!(data, two_bands);
+            let data = read::<colortype::Gray8>(&[Unspecified, Unspecified, alpha], &four_bands);
+            assert_eq!(data, four_bands);
+            let data = read::<colortype::RGB8>(&[alpha], &four_bands);
+            assert_eq!(data, four_bands);
+        }
+        // RGB with 4 bands, but without the ExtraSamples tag
+        assert_eq!(read::<colortype::RGBA8>(&[], &four_bands), four_bands);
     }
 
     #[test]
