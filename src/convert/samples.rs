@@ -11,8 +11,6 @@
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
-use std::ops::Range;
-use std::path::Path;
 use std::str::FromStr;
 
 use rayon::prelude::*;
@@ -21,8 +19,8 @@ use tiff::tags::{ExtraSamples, PhotometricInterpretation, Tag};
 use tiff::{ColorType, TiffResult};
 
 use super::cache::ChunkData;
-use super::source::{ChunkLayout, ycbcr_to_rgb};
-use crate::resample::NoDataSpec;
+use super::source::{SourceFile, check_ycbcr_support, ycbcr_to_rgb};
+use crate::resample::{NoDataSpec, parse_nodata};
 
 /// The values that become 0 and 255. Values outside are clamped.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,7 +57,10 @@ impl ValueRange {
         }
         // NaN if the range is empty, which becomes 0
         let t = (value - self.min) / (self.max - self.min);
-        (t.clamp(0.0, 1.0) * 255.0).round() as u8
+        let scaled = t.clamp(0.0, 1.0) * 255.0;
+        // The same as `round()`, which is much slower.
+        let floor = scaled as u8;
+        floor + u8::from(scaled - f64::from(floor) >= 0.5)
     }
 }
 
@@ -113,8 +114,8 @@ macro_rules! impl_sample_for_integers {
                 self as f64
             }
             fn from_f64(value: f64) -> Option<Self> {
-                let in_range = (Self::MIN as f64..=Self::MAX as f64).contains(&value);
-                (in_range && value.fract() == 0.0).then_some(value as Self)
+                let converted = value as Self;
+                (converted as f64 == value).then_some(converted)
             }
             fn invert(self) -> Self {
                 // MAX - self for unsigned integers. Signed ones can't be MinIsWhite.
@@ -196,10 +197,7 @@ fn nodata_for_samples<T: Sample>(
 }
 
 /// The nodata value as it is stored in a file of the sample type. `None` if it can't be stored.
-pub(super) fn nodata_for_type(
-    nodata: NoDataSpec,
-    sample_type: DecodingSampleType,
-) -> Option<NoDataSpec> {
+fn nodata_for_type(nodata: NoDataSpec, sample_type: DecodingSampleType) -> Option<NoDataSpec> {
     fn stored<T: Sample>(nodata: NoDataSpec) -> Option<NoDataSpec> {
         Some(NoDataSpec(nodata_as::<T>(nodata)?.map(T::to_f64)))
     }
@@ -217,7 +215,7 @@ pub(super) fn nodata_for_type(
     }
 }
 
-pub(super) fn photometric_interpretation<R: Read + Seek>(
+fn photometric_interpretation<R: Read + Seek>(
     decoder: &mut Decoder<R>,
 ) -> Result<PhotometricInterpretation, Box<dyn std::error::Error>> {
     let value = decoder.get_tag_unsigned(Tag::PhotometricInterpretation)?;
@@ -231,17 +229,17 @@ fn invert<T: Sample>(samples: &mut [T]) {
     }
 }
 
-/// Decode a chunk to the samples in the file.
+/// Decode a chunk to the samples in the file, which has the given `format`.
 ///
 /// `Decoder::read_chunk()` inverts the samples of MinIsWhite files. This inverts them back, which
 /// is exact for integers. Floats can differ slightly from the file, because they have been rounded.
 pub(super) fn read_original_chunk<R: Read + Seek>(
     decoder: &mut Decoder<R>,
     chunk_idx: u32,
-    photometric: PhotometricInterpretation,
+    format: SampleFormat,
 ) -> TiffResult<DecodingResult> {
     let mut chunk = decoder.read_chunk(chunk_idx)?;
-    if photometric == PhotometricInterpretation::WhiteIsZero {
+    if format.photometric == PhotometricInterpretation::WhiteIsZero {
         match &mut chunk {
             DecodingResult::U8(samples) => invert(samples),
             DecodingResult::U16(samples) => invert(samples),
@@ -257,13 +255,20 @@ pub(super) fn read_original_chunk<R: Read + Seek>(
 }
 
 /// Number of bands that are rendered as color, which are the first ones.
-/// See `pixel_from_chunk()` for how bands are rendered.
 fn color_band_count(stride: usize) -> usize {
     if stride >= 3 { 3 } else { 1 }
 }
 
+/// RGB of a pixel. Gray is R = G = B.
+pub(super) fn color<T: Copy>(px: &[T]) -> [T; 3] {
+    match color_band_count(px.len()) {
+        3 => [px[0], px[1], px[2]],
+        _ => [px[0]; 3],
+    }
+}
+
 /// The band that is rendered as alpha.
-fn alpha_band(stride: usize) -> Option<usize> {
+pub(super) fn alpha_band(stride: usize) -> Option<usize> {
     match stride {
         0 | 1 | 3 => None,
         2 => Some(1),
@@ -273,7 +278,7 @@ fn alpha_band(stride: usize) -> Option<usize> {
 
 /// Whether [`alpha_band()`] is really alpha. In a multi-band TIFF, it can be anything,
 /// e.g. near infrared.
-pub(super) fn has_alpha<R: Read + Seek>(decoder: &mut Decoder<R>) -> bool {
+fn has_alpha<R: Read + Seek>(decoder: &mut Decoder<R>) -> bool {
     match decoder.colortype() {
         Ok(ColorType::RGBA(_)) => true,
         Ok(ColorType::Multiband { num_samples, .. }) => {
@@ -291,12 +296,33 @@ pub(super) fn has_alpha<R: Read + Seek>(decoder: &mut Decoder<R>) -> bool {
     }
 }
 
+/// What the samples of a source are.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SampleFormat {
+    pub(super) sample_type: DecodingSampleType,
+    photometric: PhotometricInterpretation,
+    /// Not used for 8-bit sources, where [`alpha_band()`] is always alpha.
+    has_alpha: bool,
+}
+
+impl SampleFormat {
+    /// Return an error if [`convert_chunk()`] can't handle the format.
+    pub(super) fn from_decoder<R: Read + Seek>(
+        decoder: &mut Decoder<R>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let layout = decoder.image_chunk_buffer_layout(0)?;
+        check_ycbcr_support(decoder)?;
+        Ok(Self {
+            sample_type: layout.sample_type.ok_or("unknown sample type")?,
+            photometric: photometric_interpretation(decoder)?,
+            has_alpha: has_alpha(decoder),
+        })
+    }
+}
+
 /// Whether all color bands have the nodata value, or any of them is NaN, which has no color.
 fn is_nodata<T: Sample>(px: &[T], nodata: Option<[T; 3]>) -> bool {
-    let color = match color_band_count(px.len()) {
-        3 => [px[0], px[1], px[2]],
-        _ => [px[0]; 3],
-    };
+    let color = color(px);
     color.iter().any(|v| v.to_f64().is_nan()) || nodata == Some(color)
 }
 
@@ -304,10 +330,21 @@ fn stride(sample_count: usize, (width, height): (usize, usize)) -> usize {
     (sample_count / (width * height).max(1)).max(1)
 }
 
+/// Empty if no pixel is nodata.
 fn nodata_mask<T: Sample>(data: &[T], stride: usize, nodata: Option<[T; 3]>) -> Vec<bool> {
-    data.chunks_exact(stride)
+    let can_be_nan = T::from_f64(f64::NAN).is_some();
+    if nodata.is_none() && !can_be_nan {
+        return Vec::new();
+    }
+    let mask: Vec<bool> = data
+        .chunks_exact(stride)
         .map(|px| is_nodata(px, nodata))
-        .collect()
+        .collect();
+    if mask.contains(&true) {
+        mask
+    } else {
+        Vec::new()
+    }
 }
 
 fn scale_samples<T: Sample>(
@@ -336,27 +373,22 @@ fn scale_samples<T: Sample>(
     scaled
 }
 
-/// Convert a chunk of `size` pixels from [`read_original_chunk()`]. `has_alpha` is not used for
-/// 8-bit samples.
+/// Convert a chunk of `size` pixels from [`read_original_chunk()`].
 pub(super) fn convert_chunk(
     chunk: DecodingResult,
     size: (usize, usize),
-    photometric: PhotometricInterpretation,
-    has_alpha: bool,
+    format: SampleFormat,
     conversion: &SampleConversion,
 ) -> ChunkData {
-    let white_is_zero = photometric == PhotometricInterpretation::WhiteIsZero;
+    let white_is_zero = format.photometric == PhotometricInterpretation::WhiteIsZero;
     let (stride, data, nodata_mask) = match chunk {
         DecodingResult::U8(mut data) => {
-            if photometric == PhotometricInterpretation::YCbCr {
+            if format.photometric == PhotometricInterpretation::YCbCr {
                 ycbcr_to_rgb(&mut data);
             }
             let stride = stride(data.len(), size);
-            let nodata = nodata_for_samples(conversion.nodata, photometric);
-            let mask = match nodata {
-                Some(_) => nodata_mask(&data, stride, nodata),
-                None => Vec::new(),
-            };
+            let nodata = nodata_for_samples(conversion.nodata, format.photometric);
+            let mask = nodata_mask(&data, stride, nodata);
             if white_is_zero {
                 invert(&mut data);
             }
@@ -364,7 +396,7 @@ pub(super) fn convert_chunk(
         }
         chunk => with_samples!(chunk, samples => {
             let stride = stride(samples.len(), size);
-            let nodata = nodata_for_samples(conversion.nodata, photometric);
+            let nodata = nodata_for_samples(conversion.nodata, format.photometric);
             let range = if white_is_zero {
                 conversion.range.inverted()
             } else {
@@ -372,7 +404,7 @@ pub(super) fn convert_chunk(
             };
             (
                 stride,
-                scale_samples(&samples, stride, range, has_alpha),
+                scale_samples(&samples, stride, range, format.has_alpha),
                 nodata_mask(&samples, stride, nodata),
             )
         }),
@@ -405,66 +437,136 @@ fn value_range_of_samples<T: Sample>(
         })
 }
 
-fn value_range_of_chunks(
-    path: &Path,
-    layout: &ChunkLayout,
-    chunks: Range<u32>,
+/// Find the range of the values in all `sources`. This decodes all of their chunks.
+fn scan_value_range(
+    sources: &[&SourceFile],
     nodata: Option<NoDataSpec>,
-) -> Result<ValueRange, Box<dyn std::error::Error>> {
-    let mut decoder = Decoder::new(BufReader::new(File::open(path)?))?;
-    let photometric = photometric_interpretation(&mut decoder)?;
-    let has_alpha = has_alpha(&mut decoder);
-    let mut range = ValueRange::EMPTY;
-    for chunk_idx in chunks {
-        let (width, height) = layout.chunk_data_dimensions(chunk_idx);
-        let size = (width as usize, height as usize);
-        let chunk = read_original_chunk(&mut decoder, chunk_idx, photometric)?;
-        range = range.union(with_samples!(chunk, samples => {
-            value_range_of_samples(
-                &samples,
-                stride(samples.len(), size),
-                nodata_for_samples(nodata, photometric),
-                has_alpha,
+) -> Result<ValueRange, String> {
+    sources
+        .par_iter()
+        .flat_map(|source| {
+            // A decoder can be used only by one thread, so each thread opens the file.
+            let open = || Decoder::new(BufReader::new(File::open(&source.path)?));
+            let read = |decoder: &mut TiffResult<Decoder<_>>, chunk_idx| match decoder {
+                Ok(decoder) => read_original_chunk(decoder, chunk_idx, source.format)
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            (0..source.layout.chunk_count).into_par_iter().map_init(
+                open,
+                move |decoder, chunk_idx| {
+                    let chunk = read(decoder, chunk_idx)
+                        .map_err(|e| format!("{}: {e}", source.path.display()))?;
+                    let size = source.layout.chunk_data_dimensions(chunk_idx);
+                    Ok(with_samples!(chunk, samples => value_range_of_samples(
+                        &samples,
+                        stride(samples.len(), size),
+                        nodata_for_samples(nodata, source.format.photometric),
+                        source.format.has_alpha,
+                    )))
+                },
             )
-        }));
-    }
-    Ok(range)
+        })
+        .try_reduce(|| ValueRange::EMPTY, |a, b| Ok(a.union(b)))
 }
 
-/// Find the range of the values in all `sources`. This decodes all of their chunks.
-pub(super) fn scan_value_range(
-    sources: &[(&Path, &ChunkLayout)],
+/// Choose the nodata value: `cli_nodata` if provided, otherwise the one of the GDAL_NODATA tags
+/// (only when all sources agree on a single value).
+///
+/// `sources` are the tag and the sample type of each source.
+pub(super) fn resolve_nodata(
+    cli_nodata: Option<NoDataSpec>,
+    sources: &[(Option<&str>, DecodingSampleType)],
+) -> Result<Option<NoDataSpec>, Box<dyn std::error::Error>> {
+    if let Some(nodata) = cli_nodata {
+        if !sources
+            .iter()
+            .any(|&(_, sample_type)| nodata_for_type(nodata, sample_type).is_some())
+        {
+            return Err("--nodata does not fit the sample type of any input file".into());
+        }
+        return Ok(Some(nodata));
+    }
+
+    let mut resolved = None;
+    for &(tag, sample_type) in sources {
+        let value = tag.unwrap_or_default().trim();
+        let nodata = match parse_nodata(Some(value)) {
+            Ok(None) => continue,
+            Ok(Some(nodata)) => nodata_for_type(nodata, sample_type),
+            Err(_) => None,
+        };
+        let Some(nodata) = nodata else {
+            eprintln!("Warning: ignoring unsupported GDAL_NODATA value `{value}`");
+            continue;
+        };
+        if *resolved.get_or_insert(nodata) != nodata {
+            return Err(
+                "conflicting GDAL_NODATA values across input sources; please specify --nodata"
+                    .into(),
+            );
+        }
+    }
+    if resolved.is_some() {
+        println!("Using GDAL_NODATA value from source(s)");
+    }
+    Ok(resolved)
+}
+
+/// Choose the range of values to scale to 8 bits: `cli_range` if provided, otherwise the minimum
+/// and maximum of all sources that are not 8-bit.
+pub(super) fn resolve_range(
+    cli_range: Option<ValueRange>,
+    sources: &[SourceFile],
     nodata: Option<NoDataSpec>,
 ) -> Result<ValueRange, Box<dyn std::error::Error>> {
-    // Split large files, because each decoder can be used only by one thread.
-    let parts_per_file = rayon::current_num_threads() as u32 * 4;
-    let parts: Vec<_> = sources
+    let scaled: Vec<&SourceFile> = sources
         .iter()
-        .flat_map(|&(path, layout)| {
-            let count = layout.chunk_count;
-            let len = count.div_ceil(parts_per_file).max(1);
-            (0..count)
-                .step_by(len as usize)
-                .map(move |start| (path, layout, start..(start + len).min(count)))
-        })
+        .filter(|source| source.format.sample_type != DecodingSampleType::U8)
         .collect();
-    let range = parts
-        .into_par_iter()
-        .map(|(path, layout, chunks)| {
-            value_range_of_chunks(path, layout, chunks, nodata)
-                .map_err(|e| format!("{}: {e}", path.display()))
-        })
-        .try_reduce(|| ValueRange::EMPTY, |a, b| Ok(a.union(b)))?;
+    if let Some(range) = cli_range {
+        if scaled.len() < sources.len() {
+            eprintln!("warning: --range is ignored for 8-bit input files");
+        }
+        return Ok(range);
+    }
+    if scaled.is_empty() {
+        return Ok(ValueRange::EMPTY);
+    }
+
+    println!(
+        "Scanning {} file(s) for the range of values... (specify --range to skip this)",
+        scaled.len()
+    );
+    let range = scan_value_range(&scaled, nodata)?;
+    if range == ValueRange::EMPTY {
+        println!("No valid value found");
+    } else {
+        println!("Range of values: {range}");
+    }
     Ok(range)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use PhotometricInterpretation::BlackIsZero;
 
     fn range(min: f64, max: f64) -> ValueRange {
         ValueRange { min, max }
+    }
+
+    fn convert(
+        chunk: DecodingResult,
+        size: (usize, usize),
+        has_alpha: bool,
+        conversion: &SampleConversion,
+    ) -> ChunkData {
+        let format = SampleFormat {
+            sample_type: DecodingSampleType::U8,
+            photometric: PhotometricInterpretation::BlackIsZero,
+            has_alpha,
+        };
+        convert_chunk(chunk, size, format, conversion)
     }
 
     #[test]
@@ -537,13 +639,13 @@ mod tests {
             range: range(0.0, 60000.0),
         };
         let chunk = DecodingResult::U16(vec![1000, 1001, 4, 60000]);
-        let chunk = convert_chunk(chunk, (2, 2), BlackIsZero, false, &conversion);
+        let chunk = convert(chunk, (2, 2), false, &conversion);
         assert_eq!(chunk.data, [4, 4, 0, 255]);
         assert_eq!(chunk.nodata_mask, [true, false, false, false]);
 
         // In RGB, all bands must match.
         let chunk = DecodingResult::U16(vec![1000, 1000, 1000, 1000, 1000, 0]);
-        let chunk = convert_chunk(chunk, (2, 1), BlackIsZero, false, &conversion);
+        let chunk = convert(chunk, (2, 1), false, &conversion);
         assert_eq!(chunk.nodata_mask, [true, false]);
     }
 
@@ -554,7 +656,7 @@ mod tests {
             range: range(0.0, 1.0),
         };
         let chunk = DecodingResult::F32(vec![0.0, f32::NAN, 1.0]);
-        let chunk = convert_chunk(chunk, (3, 1), BlackIsZero, false, &conversion);
+        let chunk = convert(chunk, (3, 1), false, &conversion);
         assert_eq!(chunk.nodata_mask, [false, true, false]);
         assert_eq!((chunk.data[0], chunk.data[2]), (0, 255));
     }
@@ -567,7 +669,7 @@ mod tests {
         };
         let data = vec![1, 2, 3, 4, 5, 6, 7, 8];
         let chunk = DecodingResult::U8(data.clone());
-        let chunk = convert_chunk(chunk, (2, 1), BlackIsZero, false, &conversion);
+        let chunk = convert(chunk, (2, 1), false, &conversion);
         assert_eq!((chunk.stride, chunk.data), (4, data));
         assert!(chunk.nodata_mask.is_empty());
     }
@@ -581,7 +683,7 @@ mod tests {
         let data = vec![0, 500, 1000, 65535, 0, 0, 0, 32768];
         for (has_alpha, expected) in [(true, [255, 128]), (false, [255, 255])] {
             let chunk = DecodingResult::U16(data.clone());
-            let chunk = convert_chunk(chunk, (2, 1), BlackIsZero, has_alpha, &conversion);
+            let chunk = convert(chunk, (2, 1), has_alpha, &conversion);
             assert_eq!(chunk.data[..3], [0, 128, 255]);
             assert_eq!([chunk.data[3], chunk.data[7]], expected);
         }
@@ -648,5 +750,31 @@ mod tests {
             let mut decoder = Decoder::new(file).unwrap();
             assert_eq!(has_alpha(&mut decoder), expected, "{extra_samples:?}");
         }
+    }
+
+    #[test]
+    fn nodata_tags_must_agree() {
+        use DecodingSampleType::{F32, F64, I16, U8};
+        let resolve = |tags: &[(&'static str, DecodingSampleType)]| {
+            let tags: Vec<_> = tags
+                .iter()
+                .map(|&(tag, sample_type)| (Some(tag), sample_type))
+                .collect();
+            resolve_nodata(None, &tags).map(|nodata| nodata.map(|nodata| nodata.0[0]))
+        };
+        assert_eq!(resolve(&[("", U8)]).unwrap(), None);
+        assert_eq!(resolve(&[("0", U8), ("0.0", F32)]).unwrap(), Some(0.0));
+        // Values that a file can't have are ignored.
+        assert_eq!(resolve(&[("-9999", U8), ("0", U8)]).unwrap(), Some(0.0));
+        // The same value with a different precision
+        let tags = [("-3.40282347e+38", F32), ("-3.4028234663852886e+38", F64)];
+        assert_eq!(resolve(&tags).unwrap(), Some(f64::from(f32::MIN)));
+        assert!(
+            resolve(&[("nan", F32), ("nan", F64)])
+                .unwrap()
+                .unwrap()
+                .is_nan()
+        );
+        assert!(resolve(&[("-9999", I16), ("-32768", I16)]).is_err());
     }
 }

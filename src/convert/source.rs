@@ -1,11 +1,14 @@
 use std::collections::HashMap;
-use std::io::{Read, Seek};
+use std::fs::File;
+use std::io::{BufReader, Read, Seek};
+use std::path::PathBuf;
 
 use tiff::ColorType;
 use tiff::decoder::{Decoder, ifd};
 use tiff::tags::Tag;
 
 use super::cache::{ChunkData, ChunkKey};
+use super::samples::{SampleFormat, alpha_band, color};
 
 pub(super) const TAG_YCBCR_COEFFICIENTS: Tag = Tag::Unknown(529);
 
@@ -49,7 +52,7 @@ impl ChunkLayout {
     ///
     /// Interior chunks have the full nominal size. Edge chunks on the right column
     /// or bottom row may be smaller if the image dimensions are not an exact multiple.
-    pub(crate) fn chunk_data_dimensions(&self, idx: u32) -> (u32, u32) {
+    pub(crate) fn chunk_data_dimensions(&self, idx: u32) -> (usize, usize) {
         let col = idx % self.chunks_across;
         let row = idx / self.chunks_across;
 
@@ -65,8 +68,16 @@ impl ChunkLayout {
             self.chunk_height
         };
 
-        (w, h)
+        (w as usize, h as usize)
     }
+}
+
+/// An input file that is open for reading its chunks.
+pub(super) struct SourceFile {
+    pub(super) path: PathBuf,
+    pub(super) decoder: Decoder<BufReader<File>>,
+    pub(super) layout: ChunkLayout,
+    pub(super) format: SampleFormat,
 }
 
 /// Return an error if the image is YCbCr of a kind that [`ycbcr_to_rgb()`] can't convert.
@@ -176,55 +187,28 @@ fn pixel_from_chunk(chunk: &ChunkData, lx: usize, ly: usize) -> Option<[u8; 4]> 
     if chunk.nodata_mask.get(pixel_index) == Some(&true) {
         return None;
     }
-    let base = pixel_index.saturating_mul(chunk.stride);
-    if base >= chunk.data.len() {
-        return None;
-    }
-    let out = match chunk.stride {
-        0 => [0, 0, 0, 0],
-        1 => {
-            let g = chunk.data[base];
-            [g, g, g, 255]
-        }
-        2 => {
-            let g = chunk.data[base];
-            let a = *chunk.data.get(base + 1).unwrap_or(&255);
-            [g, g, g, a]
-        }
-        _ => {
-            let r = chunk.data[base];
-            let g = *chunk.data.get(base + 1).unwrap_or(&r);
-            let b = *chunk.data.get(base + 2).unwrap_or(&r);
-            let a = if chunk.stride >= 4 {
-                *chunk.data.get(base + 3).unwrap_or(&255)
-            } else {
-                255
-            };
-            [r, g, b, a]
-        }
-    };
-    Some(out)
+    let base = pixel_index * chunk.stride;
+    let px = chunk.data.get(base..base + chunk.stride)?;
+    let [r, g, b] = color(px);
+    let a = alpha_band(chunk.stride).map_or(255, |band| px[band]);
+    Some([r, g, b, a])
 }
 
 impl SourceSampler {
     /// Sample a pixel using pre-loaded chunk data from the batch map. `None` if it is nodata.
     pub(super) fn sample_pixel_opt(
-        &mut self,
+        &self,
         source_idx: usize,
         xi: isize,
         yi: isize,
         chunk_map: &HashMap<ChunkKey, ChunkData>,
-    ) -> Result<Option<[u8; 4]>, Box<dyn std::error::Error>> {
-        let Some((chunk_idx, lx, ly)) = self.reader.chunk_and_local(xi, yi) else {
-            return Ok(None);
-        };
+    ) -> Option<[u8; 4]> {
+        let (chunk_idx, lx, ly) = self.reader.chunk_and_local(xi, yi)?;
         let key = ChunkKey {
             source_idx,
             chunk_idx,
         };
-        Ok(chunk_map
-            .get(&key)
-            .and_then(|chunk| pixel_from_chunk(chunk, lx, ly)))
+        pixel_from_chunk(chunk_map.get(&key)?, lx, ly)
     }
 
     /// Call `f(xi, pixel)` for every in-bounds pixel of row `yi` with `x_start <= xi <= x_end`.
