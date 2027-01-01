@@ -26,6 +26,7 @@
 
 - Inputs that are not 8-bit no longer have visible seams between TIFF tiles or strips, and between input files.
 - Nodata values that don't fit 8 bits (e.g. `-9999`, `65535` or `nan`) are now supported, and no longer affect the colors of other pixels. NaN is always transparent.
+- In MinIsWhite files (`PhotometricInterpretation=0`), `--nodata` and the `GDAL_NODATA` tag are now compared with the original values. Previously, they were compared with the inverted ones, e.g. `255` made pixels with the value 0 transparent. If you passed an inverted value to `--nodata` because of this, pass the original one. `--range` and the printed range are original values, too; the smallest value is still white.
 - An alpha band that is not 8-bit is no longer scaled together with the colors. In multi-band files that are not 8-bit, a band that is not tagged as alpha (e.g. near infrared) no longer makes pixels transparent.
 - PixelIsArea rasters, i.e. most GeoTIFFs, are no longer shifted by half a source pixel to the upper left (north-west). This changes the output of nearly all inputs. PixelIsPoint rasters and inputs georeferenced with a world file were already placed correctly.
 - `--resampling nearest` no longer leaves a transparent line where output pixels are exactly on an edge of the raster, e.g. at 180°W or 180°E for a global raster.

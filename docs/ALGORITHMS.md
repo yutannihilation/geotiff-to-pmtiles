@@ -125,6 +125,8 @@ Without `--nodata`, the `GDAL_NODATA` tags are used if they agree. A value that 
 
 Nodata is matched once when a chunk is decoded, with the original samples before they are scaled to 8 bits. Different values can have the same 8-bit value, so matching after scaling would also hit valid pixels. For floats, the nodata value is rounded to the precision of the samples first. NaN has no color, so it is always nodata.
 
+The `tiff` crate inverts the samples of MinIsWhite files when it decodes them (`MAX - v` for unsigned integers, `1 - v` for floats). `read_original_chunk()` in `src/convert/samples.rs` inverts them back, so that nodata and the range of values (see below) are those of the file. Only the resulting 8-bit values are inverted. This is exact for integers. Floats are rounded by the inversion, and so is their nodata value, so values that differ from it by less than the rounding error (about 1e-7 for 32-bit floats near 0) are nodata, too.
+
 Matched nodata pixels are treated as transparent (`alpha=0`) and excluded from interpolation.
 
 ## Scaling to 8 Bits
@@ -134,6 +136,7 @@ Unsigned 8-bit samples are used as they are. Samples of all other types are scal
 - There is only one range for all chunks, files and color bands. A range per chunk or file would be visible as seams, and a range per band would change the hue.
 - By default, it is the minimum and maximum of all files that are not 8-bit. They are decoded completely before rendering, in parallel. Nodata, infinity, fully transparent pixels, alpha and bands that are not rendered (the 5th and later ones, for example) don't count. Nothing is sampled, so the range is exact, unlike the one of `gdal_translate -scale`.
 - `--range MIN,MAX` skips the scan. The result is the same as with `gdal_translate -ot Byte -scale MIN MAX 0 255`.
+- In MinIsWhite files, the minimum of the range becomes 255 and the maximum 0. The range is the same as for other files.
 - Alpha is scaled from 0 to the value that GDAL uses for opaque: the maximum for 8-bit and 16-bit types and 255 for larger integers. It is 1 for floats, and larger values are clamped. The 2nd band of 2 or the 4th band is alpha only if the file says so (`ExtraSamples`); otherwise, the pixels are opaque.
 
 ## YCbCr Color

@@ -82,6 +82,7 @@ Tiles have 8 bits per band. Unsigned 8-bit inputs are used as they are. Values o
 
 - By default, the minimum and maximum of all input files become 0 and 255. Nodata, NaN, infinite values and fully transparent pixels don't count. Finding them requires reading all files once more. The range is printed, and it depends on the input files.
 - With `--range MIN,MAX`, `MIN` becomes 0 and `MAX` becomes 255. Values outside are clamped. Use this to get the same colors in separate runs, to skip reading the files twice, or if a few outliers reduce the contrast.
+- In MinIsWhite files (`PhotometricInterpretation=0`), the range consists of the original values, too, but the minimum becomes 255 and the maximum 0.
 
 An alpha band is scaled separately: the maximum of the type (16-bit), 255 (32-bit and 64-bit integers) or 1 (floats) is opaque.
 
