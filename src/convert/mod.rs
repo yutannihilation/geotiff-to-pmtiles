@@ -1,17 +1,17 @@
 pub(crate) mod cache;
+mod decoders;
 mod render;
 mod samples;
 mod source;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
-use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
 use pmtiles::{Compression, PmTilesWriter, TileCoord, TileId, TileType};
 use rayon::prelude::*;
-use tiff::decoder::{ChunkType, Decoder};
+use tiff::decoder::ChunkType;
 use tiff::tags::Tag;
 
 use crate::cli::{PngCompression, Resampling, TileFormat};
@@ -22,7 +22,8 @@ use crate::resample::{
     tile_mapping_in_georef_raster, web_mercator_to_lonlat, webmerc_to_tile, zoom_for_tile_size,
 };
 
-use self::cache::{ChunkData, ChunkKey};
+use self::cache::{ChunkKey, ChunkMap};
+use self::decoders::{DecoderPool, SourceDecoder};
 use self::render::{render_tile_chunked, source_margin};
 pub use self::samples::ValueRange;
 use self::samples::{SampleFormat, convert_chunk, resolve_nodata, resolve_range};
@@ -227,43 +228,33 @@ fn compute_chunk_requirements(
     (needed_chunks, selected_sources)
 }
 
-/// Read and decompress needed TIFF chunks synchronously via the tiff crate.
+/// Read and decompress the needed TIFF chunks in parallel.
+///
+/// Chunks in `previous`, the result for the previous batch, are reused. The ones that are
+/// no longer needed are dropped first, so that both batches are never in memory at once.
 fn read_chunks(
     needed_chunks: &HashSet<ChunkKey>,
-    sources: &mut [SourceFile],
+    previous: ChunkMap,
+    decoders: &DecoderPool,
+    sources: &[SourceFile],
     range: ValueRange,
-) -> Result<HashMap<ChunkKey, ChunkData>, Box<dyn std::error::Error>> {
-    if needed_chunks.is_empty() {
-        return Ok(HashMap::new());
-    }
+) -> Result<ChunkMap, Box<dyn std::error::Error>> {
+    let mut chunk_map = previous;
+    chunk_map.retain(|key| needed_chunks.contains(key));
 
-    // Group chunks by source for sequential reads per decoder
-    let mut by_source: HashMap<usize, Vec<u32>> = HashMap::new();
-    for key in needed_chunks {
-        by_source
-            .entry(key.source_idx)
-            .or_default()
-            .push(key.chunk_idx);
-    }
+    let mut missing: Vec<ChunkKey> = needed_chunks
+        .iter()
+        .filter(|key| chunk_map.get(key).is_none())
+        .copied()
+        .collect();
+    missing.sort_unstable_by_key(|key| (key.source_idx, key.chunk_idx));
 
-    let mut chunk_map = HashMap::with_capacity(needed_chunks.len());
-    for (source_idx, chunk_indices) in &mut by_source {
-        chunk_indices.sort_unstable();
-        let source = &mut sources[*source_idx];
-
-        for &chunk_idx in chunk_indices.iter() {
-            let chunk = source.format.read_chunk(&mut source.decoder, chunk_idx)?;
-            let size = source.layout.chunk_data_dimensions(chunk_idx);
-            chunk_map.insert(
-                ChunkKey {
-                    source_idx: *source_idx,
-                    chunk_idx,
-                },
-                convert_chunk(chunk, size, &source.format, source.nodata, range),
-            );
-        }
-    }
-
+    let chunks = decoders.map_chunks(&missing, |decoder, key| {
+        let SourceFile { format, nodata, .. } = &sources[key.source_idx];
+        let (chunk, size) = format.read_chunk(decoder, key.chunk_idx)?;
+        Ok(convert_chunk(chunk, size, format, *nodata, range))
+    })?;
+    chunk_map.extend(missing.into_iter().zip(chunks));
     Ok(chunk_map)
 }
 
@@ -328,7 +319,7 @@ pub fn convert(
 
     // Open all source TIFFs and compute layouts.
     let source_paths: Vec<_> = sources_meta.iter().map(|m| m.path.clone()).collect();
-    let mut sources = open_sources(&source_paths)?;
+    let (decoders, mut sources) = open_sources(source_paths)?;
 
     let nodata_tags: Vec<_> = sources_meta
         .iter()
@@ -376,7 +367,7 @@ pub fn convert(
     let (center_lon, _) = web_mercator_to_lonlat(nearest_x(center_x, 0.0), 0.0);
     let center_lat = (min_lat + max_lat) / 2.0;
 
-    let range = resolve_range(range, &sources)?;
+    let range = resolve_range(range, &sources, &decoders)?;
 
     let pmtiles_tile_type = match tile_format {
         TileFormat::Avif => TileType::Avif,
@@ -470,8 +461,9 @@ pub fn convert(
 
     // --- Batch-based pipeline ---
     //
-    //   Phase 1 (main thread, CPU): Compute which TIFF chunks each tile needs
-    //   Phase 2 (main thread, sync I/O): Read + decompress + convert to 8 bits all needed chunks
+    //   Phase 1 (rayon thread pool): Compute which TIFF chunks each tile needs
+    //   Phase 2 (rayon thread pool): Read + decompress + convert to 8 bits all needed chunks,
+    //     except for the ones left from the previous batch
     //   Phase 3 (rayon thread pool): Render tiles from pre-loaded chunks + encode (AVIF, WebP, or PNG)
     //   Phase 4 (main thread): Write encoded tiles to PMTiles
 
@@ -479,11 +471,29 @@ pub fn convert(
         TileFormat::Avif => Some(crate::resample::make_avif_encoder(avif_speed, avif_quality)),
         _ => None,
     };
+    let encode_tile = |rgba: &[u8]| match tile_format {
+        TileFormat::Avif => crate::resample::encode_avif(
+            avif_encoder.as_ref().expect("avif_encoder must be set"),
+            rgba,
+        ),
+        TileFormat::Png => {
+            let compression = match png_compression {
+                PngCompression::Fast => png::Compression::Fast,
+                PngCompression::Balanced => png::Compression::Balanced,
+                PngCompression::High => png::Compression::High,
+            };
+            crate::resample::encode_png(rgba, compression)
+        }
+        TileFormat::WebpLossless => crate::resample::encode_webp(rgba, None),
+        TileFormat::WebpLossy => crate::resample::encode_webp(rgba, Some(webp_quality)),
+    };
     let (encoded_tx, encoded_rx) = mpsc::channel::<(usize, Result<Option<Vec<u8>>, String>)>();
     let mut next_to_write = 0usize;
     let mut ready_by_write_idx = vec![None::<Option<Vec<u8>>>; total_tiles];
     let mut render_error: Option<String> = None;
     let mut reported_bucket = 0usize;
+    let mut chunk_map = ChunkMap::default();
+    let samplers = make_samplers(&source_specs);
 
     for batch in render_jobs.chunks(BATCH_SIZE) {
         // Phase 1: Compute chunk requirements for all tiles in this batch (rayon).
@@ -509,49 +519,22 @@ pub fn convert(
             })
             .collect();
 
-        // Phase 2: Read all needed chunks synchronously
-        let chunk_map = read_chunks(&batch_chunks, &mut sources, range)?;
+        // Phase 2: Read all needed chunks that the previous batch didn't have (rayon).
+        chunk_map = read_chunks(&batch_chunks, chunk_map, &decoders, &sources, range)?;
 
         // Phase 3: Render tiles in parallel with rayon
         let tx = encoded_tx.clone();
         batch_selections
             .par_iter()
             .map_init(
-                || {
-                    (
-                        make_samplers(&source_specs),
-                        Vec::with_capacity(TILE_SIZE * TILE_SIZE * 4),
-                    )
-                },
-                |(sources, rgba_buf), (job, selected)| {
-                    render_tile_chunked(sources, selected, resampling, &chunk_map, rgba_buf);
-                    let encode = || -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
-                        if rgba_buf.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
-                            return Ok(None);
-                        }
-                        let encoded = match tile_format {
-                            TileFormat::Avif => crate::resample::encode_avif(
-                                avif_encoder.as_ref().expect("avif_encoder must be set"),
-                                rgba_buf,
-                            )?,
-                            TileFormat::Png => {
-                                let compression = match png_compression {
-                                    PngCompression::Fast => png::Compression::Fast,
-                                    PngCompression::Balanced => png::Compression::Balanced,
-                                    PngCompression::High => png::Compression::High,
-                                };
-                                crate::resample::encode_png(rgba_buf, compression)?
-                            }
-                            TileFormat::WebpLossless => {
-                                crate::resample::encode_webp(rgba_buf, None)?
-                            }
-                            TileFormat::WebpLossy => {
-                                crate::resample::encode_webp(rgba_buf, Some(webp_quality))?
-                            }
-                        };
-                        Ok(Some(encoded))
+                || Vec::with_capacity(TILE_SIZE * TILE_SIZE * 4),
+                |rgba_buf, (job, selected)| {
+                    render_tile_chunked(&samplers, selected, resampling, &chunk_map, rgba_buf);
+                    let result = if rgba_buf.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+                        Ok(None)
+                    } else {
+                        encode_tile(rgba_buf).map(Some).map_err(|e| e.to_string())
                     };
-                    let result = encode().map_err(|e| e.to_string());
 
                     let _ = tx.send((job.write_idx, result));
                 },
@@ -628,70 +611,59 @@ pub fn convert(
     Ok(())
 }
 
-/// Open all source TIFFs, without nodata, and check that `read_chunks()` can read them.
-fn open_sources(paths: &[PathBuf]) -> Result<Vec<SourceFile>, Box<dyn std::error::Error>> {
-    let mut sources = Vec::with_capacity(paths.len());
+/// Check that all source TIFFs are supported, and get what is needed to read them, except nodata.
+fn open_sources(
+    paths: Vec<PathBuf>,
+) -> Result<(DecoderPool, Vec<SourceFile>), Box<dyn std::error::Error>> {
+    let source_count = paths.len();
+    let decoders = DecoderPool::new(paths);
+    let sources = (0..source_count)
+        .map(|source_idx| decoders.with_decoder(source_idx, read_source))
+        .collect::<Result<_, _>>()?;
+    Ok((decoders, sources))
+}
 
-    for path in paths {
-        let file = File::open(path)?;
-        let mut decoder = Decoder::new(BufReader::new(file))?;
+/// Get the layout and the sample format of a source, or return an error if it is not supported.
+fn read_source(decoder: &mut SourceDecoder) -> Result<SourceFile, Box<dyn std::error::Error>> {
+    let layout = ChunkLayout::from_decoder(decoder)
+        .map_err(|e| format!("unsupported TIFF layout (no valid chunk layout): {e}"))?;
 
-        let layout = ChunkLayout::from_decoder(&mut decoder).map_err(|e| {
-            format!(
-                "{}: unsupported TIFF layout (no valid chunk layout): {e}",
-                path.display()
-            )
-        })?;
-
-        // Check planar configuration — only chunky is supported
-        let planar = decoder
-            .get_tag_u32(TAG_PLANAR_CONFIGURATION)
-            .ok()
-            .map(|v| v as u16)
-            .unwrap_or(1);
-        if planar == 2 {
-            return Err(format!(
-                "{}: planar TIFF configuration is not supported",
-                path.display()
-            )
-            .into());
-        }
-
-        // The `tiff` crate would decode the start of the file instead of the missing chunks.
-        let offsets = decoder.get_tag_u64_vec(match decoder.get_chunk_type() {
-            ChunkType::Strip => Tag::StripOffsets,
-            ChunkType::Tile => Tag::TileOffsets,
-        })?;
-        if offsets.contains(&0) {
-            return Err(format!(
-                "{0}: sparse TIFF is not supported. Fill the missing tiles or strips, e.g. `gdal_translate -co TILED=YES -co COMPRESS=DEFLATE {0} <output>`",
-                path.display()
-            )
-            .into());
-        }
-
-        // Reject what `read_chunks()` can't handle before the output file is created.
-        let format = SampleFormat::from_decoder(&mut decoder).map_err(|e| {
-                format!(
-                    "{0}: unsupported pixel format: {e}. Convert it to RGB, e.g. `gdal_translate -co TILED=YES -co COMPRESS=DEFLATE {0} <output>`",
-                    path.display()
-                )
-            })?;
-
-        sources.push(SourceFile {
-            path: path.clone(),
-            decoder,
-            layout,
-            format,
-            nodata: None,
-        });
+    // Check planar configuration — only chunky is supported
+    let planar = decoder
+        .get_tag_u32(TAG_PLANAR_CONFIGURATION)
+        .ok()
+        .map(|v| v as u16)
+        .unwrap_or(1);
+    if planar == 2 {
+        return Err("planar TIFF configuration is not supported".into());
     }
 
-    Ok(sources)
+    // The `tiff` crate would decode the start of the file instead of the missing chunks.
+    let offsets = decoder.get_tag_u64_vec(match decoder.get_chunk_type() {
+        ChunkType::Strip => Tag::StripOffsets,
+        ChunkType::Tile => Tag::TileOffsets,
+    })?;
+    if offsets.contains(&0) {
+        return Err("sparse TIFF is not supported. Fill the missing tiles or strips, e.g. `gdal_translate -co TILED=YES -co COMPRESS=DEFLATE <input> <output>`".into());
+    }
+
+    // Reject what `read_chunks()` can't handle before the output file is created.
+    let format = SampleFormat::from_decoder(decoder).map_err(|e| {
+        format!(
+            "unsupported pixel format: {e}. Convert it to RGB, e.g. `gdal_translate -co TILED=YES -co COMPRESS=DEFLATE <input> <output>`"
+        )
+    })?;
+
+    Ok(SourceFile {
+        layout,
+        format,
+        nodata: None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::cache::ChunkData;
     use super::render::pixel_center;
     use super::source::TAG_YCBCR_COEFFICIENTS;
     use super::*;
@@ -864,8 +836,7 @@ mod tests {
             .unwrap()
             .write_image::<colortype::RGB8>(width as u32, height as u32, data)
             .unwrap();
-        let mut sources = open_sources(std::slice::from_ref(&path)).unwrap();
-        std::fs::remove_file(path).unwrap();
+        let (decoders, sources) = open_sources(vec![path.clone()]).unwrap();
 
         let spec = SourceSpec {
             width,
@@ -876,7 +847,15 @@ mod tests {
         let parts = source_parts(std::slice::from_ref(&spec)).unwrap();
         let (chunks, selected) =
             compute_chunk_requirements(tile, std::slice::from_ref(&spec), &parts, resampling);
-        let chunk_map = read_chunks(&chunks, &mut sources, ValueRange::EMPTY).unwrap();
+        let chunk_map = read_chunks(
+            &chunks,
+            ChunkMap::default(),
+            &decoders,
+            &sources,
+            ValueRange::EMPTY,
+        )
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
         let mut out = Vec::new();
         render_tile_chunked(
             &make_samplers(&[spec]),
@@ -1112,11 +1091,134 @@ mod tests {
 
     /// Read all chunks of a file in the order of the index.
     fn read_all_chunks(path: PathBuf) -> Vec<ChunkData> {
-        let mut sources = open_sources(&[path]).unwrap();
+        let (decoders, sources) = open_sources(vec![path]).unwrap();
         let keys: Vec<_> = all_chunk_keys(&sources[0].layout).collect();
         let needed = keys.iter().copied().collect();
-        let mut chunks = read_chunks(&needed, &mut sources, ValueRange::EMPTY).unwrap();
-        keys.iter().map(|k| chunks.remove(k).unwrap()).collect()
+        let chunks = read_chunks(
+            &needed,
+            ChunkMap::default(),
+            &decoders,
+            &sources,
+            ValueRange::EMPTY,
+        )
+        .unwrap();
+        keys.iter()
+            .map(|key| chunks.get(key).unwrap().clone())
+            .collect()
+    }
+
+    #[test]
+    fn read_chunks_returns_each_chunk_under_its_key() {
+        // Chunks of one row. The colors tell the file and the row.
+        let rasters = [0, 100].map(|blue| {
+            DegreeRaster::new::<colortype::RGB8, _>(
+                &format!("keys_{blue}"),
+                false,
+                (0.0, 80.0),
+                (3, 160),
+                None,
+                |_, y| [y as u8, 0, blue],
+            )
+        });
+        let paths = rasters.iter().map(|raster| raster.0.clone()).collect();
+        let (decoders, sources) = open_sources(paths).unwrap();
+        // Not all rows, and with gaps
+        let needed: HashSet<_> = (0..2)
+            .flat_map(|source_idx| {
+                let rows = (0..160).filter(|row| row % 7 != 3);
+                rows.map(move |chunk_idx| ChunkKey {
+                    source_idx,
+                    chunk_idx,
+                })
+            })
+            .collect();
+        assert_eq!(needed.len(), 2 * (160 - 23));
+
+        let chunks = read_chunks(
+            &needed,
+            ChunkMap::default(),
+            &decoders,
+            &sources,
+            ValueRange::EMPTY,
+        )
+        .unwrap();
+        for source_idx in 0..2 {
+            for chunk_idx in 0..160 {
+                let key = ChunkKey {
+                    source_idx,
+                    chunk_idx,
+                };
+                let expected = needed
+                    .contains(&key)
+                    .then(|| [chunk_idx as u8, 0, source_idx as u8 * 100].repeat(3));
+                let data = chunks.get(&key).map(|chunk| chunk.data.clone());
+                assert_eq!(data, expected, "{key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn read_chunks_reuses_the_previous_batch() {
+        let raster = DegreeRaster::new::<colortype::RGB8, _>(
+            "reuse",
+            false,
+            (0.0, 2.0),
+            (1, 4),
+            None,
+            |_, y| [y as u8; 3],
+        );
+        let (decoders, sources) = open_sources(vec![raster.0.clone()]).unwrap();
+        let key = |chunk_idx| ChunkKey {
+            source_idx: 0,
+            chunk_idx,
+        };
+        // Different from the file, to see which chunks are read from it
+        let previous = [0, 1].map(|chunk_idx| {
+            let chunk = ChunkData {
+                width: 1,
+                stride: 3,
+                data: vec![200; 3],
+                nodata_mask: Vec::new(),
+            };
+            (key(chunk_idx), chunk)
+        });
+        let needed = HashSet::from([key(1), key(2)]);
+
+        let mut chunk_map = ChunkMap::default();
+        chunk_map.extend(previous);
+        let chunks =
+            read_chunks(&needed, chunk_map, &decoders, &sources, ValueRange::EMPTY).unwrap();
+        let data = |chunk_idx| chunks.get(&key(chunk_idx)).map(|chunk| &chunk.data[..]);
+        assert_eq!(data(0), None);
+        assert_eq!(data(1), Some(&[200; 3][..]));
+        assert_eq!(data(2), Some(&[2; 3][..]));
+    }
+
+    #[test]
+    fn read_chunks_fails_with_the_path_of_a_broken_file() {
+        let raster = DegreeRaster::new::<colortype::RGB8, _>(
+            "broken",
+            false,
+            (0.0, 2.0),
+            (1, 4),
+            None,
+            |_, _| [0; 3],
+        );
+        let (decoders, sources) = open_sources(vec![raster.0.clone()]).unwrap();
+        let needed = all_chunk_keys(&sources[0].layout).collect();
+        std::fs::write(&raster.0, []).unwrap();
+
+        let err = read_chunks(
+            &needed,
+            ChunkMap::default(),
+            &decoders,
+            &sources,
+            ValueRange::EMPTY,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.starts_with(&raster.0.display().to_string()), "{err}");
     }
 
     #[test]
@@ -1140,7 +1242,7 @@ mod tests {
         assert_eq!(chunks.len(), expected.len());
         for (i, (chunk, expected)) in chunks.iter().zip(expected).enumerate() {
             assert_eq!(chunk.width, if i % 2 == 0 { 16 } else { 8 });
-            assert_eq!((chunk.height, chunk.stride), (16, 3));
+            assert_eq!((chunk.data.len() / chunk.width, chunk.stride), (16 * 3, 3));
             for px in chunk.data.as_chunks::<3>().0 {
                 let is_close = px.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2);
                 assert!(is_close, "tile {i}: {px:?} != {expected:?}");
@@ -1161,7 +1263,7 @@ mod tests {
             ("subsampled", None, [2, 2], "chroma subsampling"),
         ] {
             let err = with_ycbcr_tiff(name, coefficients, subsampling, |path| {
-                open_sources(&[path]).err().unwrap().to_string()
+                open_sources(vec![path]).err().unwrap().to_string()
             });
             assert!(err.contains(expected), "{err}");
         }
@@ -1223,7 +1325,7 @@ mod tests {
             all_chunks: bool,
         ) -> Vec<u8> {
             let meta = crate::resample::read_source_metadata(self.0.clone(), None).unwrap();
-            let mut sources = open_sources(std::slice::from_ref(&self.0)).unwrap();
+            let (decoders, sources) = open_sources(vec![self.0.clone()]).unwrap();
             let specs = [SourceSpec::from_meta(meta, sources[0].layout.clone())];
             let parts = source_parts(&specs).unwrap();
             let (mut chunks, selected) =
@@ -1231,7 +1333,14 @@ mod tests {
             if all_chunks {
                 chunks = all_chunk_keys(&sources[0].layout).collect();
             }
-            let chunk_map = read_chunks(&chunks, &mut sources, ValueRange::EMPTY).unwrap();
+            let chunk_map = read_chunks(
+                &chunks,
+                ChunkMap::default(),
+                &decoders,
+                &sources,
+                ValueRange::EMPTY,
+            )
+            .unwrap();
             let samplers = make_samplers(&specs);
             let mut out = Vec::new();
             render_tile_chunked(&samplers, &selected, resampling, &chunk_map, &mut out);
@@ -1466,10 +1575,10 @@ mod tests {
             None,
             |_, _| [7],
         );
-        let paths = [raster.0.clone()];
-        let mut decoder = open_sources(&paths).unwrap().remove(0).decoder;
-        let offsets: Vec<u8> = decoder
-            .get_tag_u64_vec(Tag::StripOffsets)
+        let paths = vec![raster.0.clone()];
+        let (decoders, _) = open_sources(paths.clone()).unwrap();
+        let offsets: Vec<u8> = decoders
+            .with_decoder(0, |decoder| Ok(decoder.get_tag_u64_vec(Tag::StripOffsets)?))
             .unwrap()
             .into_iter()
             .flat_map(|offset| (offset as u32).to_ne_bytes())
@@ -1484,7 +1593,7 @@ mod tests {
         file[at + 4..at + 8].fill(0);
         std::fs::write(&raster.0, file).unwrap();
 
-        let err = open_sources(&paths).err().unwrap().to_string();
+        let err = open_sources(paths).err().unwrap().to_string();
         assert!(err.contains("sparse TIFF"), "{err}");
     }
 

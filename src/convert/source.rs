@@ -1,14 +1,11 @@
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufReader, Read, Seek};
-use std::path::PathBuf;
+use std::io::{Read, Seek};
 
 use tiff::ColorType;
 use tiff::decoder::{Decoder, ifd};
 use tiff::tags::Tag;
 
-use super::cache::{ChunkData, ChunkKey};
-use super::samples::{SampleFormat, alpha_band, color};
+use super::cache::{ChunkKey, ChunkMap, PixelRow};
+use super::samples::SampleFormat;
 use crate::resample::NoDataSpec;
 
 pub(super) const TAG_YCBCR_COEFFICIENTS: Tag = Tag::Unknown(529);
@@ -48,35 +45,10 @@ impl ChunkLayout {
             chunk_count,
         })
     }
-
-    /// Returns the actual pixel dimensions `(width, height)` of the chunk at index `idx`.
-    ///
-    /// Interior chunks have the full nominal size. Edge chunks on the right column
-    /// or bottom row may be smaller if the image dimensions are not an exact multiple.
-    pub(crate) fn chunk_data_dimensions(&self, idx: u32) -> (usize, usize) {
-        let col = idx % self.chunks_across;
-        let row = idx / self.chunks_across;
-
-        let w = if (col + 1) * self.chunk_width > self.image_width {
-            self.image_width - col * self.chunk_width
-        } else {
-            self.chunk_width
-        };
-
-        let h = if (row + 1) * self.chunk_height > self.image_height {
-            self.image_height - row * self.chunk_height
-        } else {
-            self.chunk_height
-        };
-
-        (w as usize, h as usize)
-    }
 }
 
-/// An input file that is open for reading its chunks.
+/// What is needed to read an input file with a decoder of the `DecoderPool`.
 pub(super) struct SourceFile {
-    pub(super) path: PathBuf,
-    pub(super) decoder: Decoder<BufReader<File>>,
     pub(super) layout: ChunkLayout,
     pub(super) format: SampleFormat,
     /// Value of transparent pixels.
@@ -181,20 +153,12 @@ impl ChunkedTiffSampler {
     }
 }
 
-/// `None` if the pixel is nodata or outside of the chunk.
-fn pixel_from_chunk(chunk: &ChunkData, lx: usize, ly: usize) -> Option<[u8; 4]> {
-    if lx >= chunk.width || ly >= chunk.height {
-        return None;
-    }
-    let pixel_index = ly * chunk.width + lx;
-    if chunk.nodata_mask.get(pixel_index) == Some(&true) {
-        return None;
-    }
-    let base = pixel_index * chunk.stride;
-    let px = chunk.data.get(base..base + chunk.stride)?;
-    let [r, g, b] = color(px);
-    let a = alpha_band(chunk.stride).map_or(255, |band| px[band]);
-    Some([r, g, b, a])
+/// Consecutive pixels of a row that lie in the same chunk.
+pub(super) struct RowSegment<'a> {
+    /// Position of the first pixel in the source.
+    pub(super) x: isize,
+    pub(super) y: isize,
+    pub(super) pixels: PixelRow<'a>,
 }
 
 impl SourceSampler {
@@ -204,53 +168,187 @@ impl SourceSampler {
         source_idx: usize,
         xi: isize,
         yi: isize,
-        chunk_map: &HashMap<ChunkKey, ChunkData>,
+        chunk_map: &ChunkMap,
     ) -> Option<[u8; 4]> {
         let (chunk_idx, lx, ly) = self.reader.chunk_and_local(xi, yi)?;
-        let key = ChunkKey {
+        let chunk = chunk_map.get(&ChunkKey {
             source_idx,
             chunk_idx,
-        };
-        pixel_from_chunk(chunk_map.get(&key)?, lx, ly)
+        })?;
+        let (_, px) = chunk.row(lx, ly, 1).valid_pixels().next()?;
+        Some(px)
     }
 
-    /// Call `f(xi, pixel)` for every in-bounds pixel of row `yi` with `x_start <= xi <= x_end`.
+    /// Call `f` for the pixels in a box, whose bounds are inclusive, one row of one chunk at a
+    /// time, including nodata. Each chunk is looked up only once.
     ///
-    /// Looks up each chunk once per row segment instead of once per pixel.
-    /// Nodata, out-of-bounds pixels and pixels of chunks missing from `chunk_map` are skipped.
-    pub(super) fn for_each_pixel_in_row(
+    /// Out-of-bounds pixels and pixels of chunks missing from `chunk_map` are skipped.
+    #[inline(always)]
+    pub(super) fn for_each_row_segment<'a>(
         &self,
         source_idx: usize,
-        yi: isize,
-        x_start: isize,
-        x_end: isize,
-        chunk_map: &HashMap<ChunkKey, ChunkData>,
-        mut f: impl FnMut(isize, [u8; 4]),
+        (x_min, x_max): (isize, isize),
+        (y_min, y_max): (isize, isize),
+        chunk_map: &'a ChunkMap,
+        mut f: impl FnMut(RowSegment<'a>),
     ) {
         let r = &self.reader;
-        if yi < 0 || yi >= r.height as isize {
-            return;
-        }
-        let mut xi = x_start.max(0);
-        let x_end = x_end.min(r.width as isize - 1);
-        while xi <= x_end {
-            let Some((chunk_idx, lx, ly)) = r.chunk_and_local(xi, yi) else {
-                return;
-            };
-            // Last x (inclusive) of this row segment that lies in the same chunk.
-            let seg_end = (xi - lx as isize + r.chunk_w as isize - 1).min(x_end);
-            let key = ChunkKey {
-                source_idx,
-                chunk_idx,
-            };
-            if let Some(chunk) = chunk_map.get(&key) {
-                for (offset, x) in (xi..=seg_end).enumerate() {
-                    if let Some(px) = pixel_from_chunk(chunk, lx + offset, ly) {
-                        f(x, px);
+        let (x_min, y_min) = (x_min.max(0), y_min.max(0));
+        let x_max = x_max.min(r.width as isize - 1);
+        let y_max = y_max.min(r.height as isize - 1);
+
+        let mut y = y_min;
+        while y <= y_max {
+            let mut x = x_min;
+            let mut next_y = y_max + 1;
+            while x <= x_max {
+                let Some((chunk_idx, lx, ly)) = r.chunk_and_local(x, y) else {
+                    break;
+                };
+                let next_x = (x + (r.chunk_w - lx) as isize).min(x_max + 1);
+                next_y = (y + (r.chunk_h - ly) as isize).min(y_max + 1);
+                let key = ChunkKey {
+                    source_idx,
+                    chunk_idx,
+                };
+                if let Some(chunk) = chunk_map.get(&key) {
+                    for (row, y) in (ly..).zip(y..next_y) {
+                        let pixels = chunk.row(lx, row, (next_x - x) as usize);
+                        if !pixels.is_empty() {
+                            f(RowSegment { x, y, pixels });
+                        }
                     }
                 }
+                x = next_x;
             }
-            xi = seg_end + 1;
+            y = next_y;
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::convert::cache::ChunkData;
+
+    /// One 5x4 source split into 2x2 chunks, with the first `stride` samples of each pixel.
+    /// The pixels at `nodata` are nodata.
+    pub(in crate::convert) fn source_from_pixels<const N: usize>(
+        stride: usize,
+        pixel: impl Fn(usize, usize) -> [u8; N],
+        nodata: &[(usize, usize)],
+    ) -> (Vec<SourceSampler>, ChunkMap) {
+        let (width, height, chunk) = (5usize, 4usize, 2usize);
+        let chunks_across = width.div_ceil(chunk);
+        let chunks_down = height.div_ceil(chunk);
+        let mut chunk_map = ChunkMap::default();
+        for cy in 0..chunks_down {
+            for cx in 0..chunks_across {
+                let cw = chunk.min(width - cx * chunk);
+                let ch = chunk.min(height - cy * chunk);
+                let mut data = Vec::new();
+                let mut nodata_mask = Vec::new();
+                for ly in 0..ch {
+                    for lx in 0..cw {
+                        let (x, y) = (cx * chunk + lx, cy * chunk + ly);
+                        data.extend_from_slice(&pixel(x, y)[..stride]);
+                        nodata_mask.push(nodata.contains(&(x, y)));
+                    }
+                }
+                if !nodata_mask.contains(&true) {
+                    nodata_mask.clear();
+                }
+                let key = ChunkKey {
+                    source_idx: 0,
+                    chunk_idx: (cy * chunks_across + cx) as u32,
+                };
+                let chunk = ChunkData {
+                    width: cw,
+                    stride,
+                    data,
+                    nodata_mask,
+                };
+                chunk_map.extend([(key, chunk)]);
+            }
+        }
+        let reader = ChunkedTiffSampler {
+            width,
+            height,
+            chunk_w: chunk,
+            chunk_h: chunk,
+            chunks_across,
+            chunk_count: chunks_across * chunks_down,
+        };
+        (vec![SourceSampler { reader }], chunk_map)
+    }
+
+    /// A gray source whose pixels are `10 * y + x`.
+    fn sampler(nodata: &[(usize, usize)]) -> (SourceSampler, ChunkMap) {
+        let (mut samplers, chunk_map) = source_from_pixels(1, |x, y| [(10 * y + x) as u8], nodata);
+        (samplers.remove(0), chunk_map)
+    }
+
+    fn pixels_in_box(
+        (sampler, chunk_map): &(SourceSampler, ChunkMap),
+        x_range: (isize, isize),
+        y_range: (isize, isize),
+    ) -> Vec<u8> {
+        let mut pixels = Vec::new();
+        sampler.for_each_row_segment(0, x_range, y_range, chunk_map, |segment| {
+            for (i, [value, ..]) in segment.pixels.valid_pixels() {
+                let expected = 10 * segment.y + segment.x + i as isize;
+                assert_eq!(isize::from(value), expected, "the position is wrong");
+                pixels.push(value);
+            }
+        });
+        pixels.sort_unstable();
+        pixels
+    }
+
+    #[test]
+    fn row_segments_cover_each_pixel_of_the_box_once() {
+        let source = sampler(&[]);
+        for (x_min, x_max) in (-2..7).flat_map(|min| (min..7).map(move |max| (min, max))) {
+            for (y_min, y_max) in (-2..6).flat_map(|min| (min..6).map(move |max| (min, max))) {
+                let expected: Vec<u8> = (0..4_u8)
+                    .flat_map(|y| (0..5_u8).map(move |x| (x, y)))
+                    .filter(|&(x, y)| {
+                        (x_min..=x_max).contains(&x.into()) && (y_min..=y_max).contains(&y.into())
+                    })
+                    .map(|(x, y)| 10 * y + x)
+                    .collect();
+                let pixels = pixels_in_box(&source, (x_min, x_max), (y_min, y_max));
+                assert_eq!(pixels, expected, "{x_min}..={x_max}, {y_min}..={y_max}");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_pixels_are_skipped() {
+        let (sampler, mut chunk_map) = sampler(&[(4, 0), (0, 2), (3, 2)]);
+        // Without the chunk in the middle of the upper row
+        chunk_map.retain(|key| key.chunk_idx != 1);
+        // Too short, as for images with less than a byte per sample
+        let key = ChunkKey {
+            source_idx: 0,
+            chunk_idx: 0,
+        };
+        let short = ChunkData {
+            width: 2,
+            stride: 1,
+            data: vec![0],
+            nodata_mask: Vec::new(),
+        };
+        chunk_map.extend([(key, short)]);
+
+        assert_eq!(sampler.sample_pixel_opt(0, 2, 0, &chunk_map), None);
+        assert_eq!(sampler.sample_pixel_opt(0, 1, 0, &chunk_map), None);
+        assert_eq!(sampler.sample_pixel_opt(0, 3, 2, &chunk_map), None);
+        assert_eq!(
+            sampler.sample_pixel_opt(0, 4, 1, &chunk_map),
+            Some([14, 14, 14, 255])
+        );
+        let pixels = pixels_in_box(&(sampler, chunk_map), (0, 4), (0, 2));
+        assert_eq!(pixels, [0, 14, 21, 22, 24]);
     }
 }
