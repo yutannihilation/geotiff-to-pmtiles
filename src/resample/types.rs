@@ -5,6 +5,9 @@ use super::Crs;
 /// Half of the width of the world in Web Mercator metres, i.e. x of 180°.
 pub(crate) const ORIGIN_SHIFT: f64 = 20_037_508.342_789_244;
 
+/// Width of the world in Web Mercator metres.
+pub(crate) const WORLD_WIDTH: f64 = 2.0 * ORIGIN_SHIFT;
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Pt {
     pub(crate) x: f64,
@@ -15,6 +18,69 @@ pub(crate) fn lerp(a: Pt, b: Pt, t: f64) -> Pt {
     Pt {
         x: a.x + (b.x - a.x) * t,
         y: a.y + (b.y - a.y) * t,
+    }
+}
+
+/// Axis-aligned bounds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Bounds {
+    pub(crate) min_x: f64,
+    pub(crate) min_y: f64,
+    pub(crate) max_x: f64,
+    pub(crate) max_y: f64,
+}
+
+impl Bounds {
+    pub(crate) const EMPTY: Self = Self {
+        min_x: f64::INFINITY,
+        min_y: f64::INFINITY,
+        max_x: f64::NEG_INFINITY,
+        max_y: f64::NEG_INFINITY,
+    };
+
+    pub(crate) fn of_points(points: impl IntoIterator<Item = Pt>) -> Self {
+        points.into_iter().fold(Self::EMPTY, |bounds, p| {
+            bounds.union(Self {
+                min_x: p.x,
+                min_y: p.y,
+                max_x: p.x,
+                max_y: p.y,
+            })
+        })
+    }
+
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            min_x: self.min_x.min(other.min_x),
+            min_y: self.min_y.min(other.min_y),
+            max_x: self.max_x.max(other.max_x),
+            max_y: self.max_y.max(other.max_y),
+        }
+    }
+
+    pub(crate) fn intersects(&self, tile: &TileBounds) -> bool {
+        tile.ul.x <= self.max_x
+            && tile.lr.x >= self.min_x
+            && tile.lr.y <= self.max_y
+            && tile.ul.y >= self.min_y
+    }
+
+    /// Split bounds in Web Mercator, which can be outside of the world, and move the parts
+    /// into the world. Returns them with the distance to move them back. A part up to
+    /// `tolerance` wide at the west or east end is dropped.
+    pub(crate) fn split_at_antimeridian(self, tolerance: f64) -> impl Iterator<Item = (f64, Self)> {
+        let first = ((self.min_x + tolerance + ORIGIN_SHIFT) / WORLD_WIDTH).floor() as i64;
+        let last = ((self.max_x - tolerance + ORIGIN_SHIFT) / WORLD_WIDTH).ceil() as i64 - 1;
+        // `last` can be less than `first` if the tolerance is half of the width or more
+        (first..=last.max(first)).map(move |world| {
+            let x_shift = world as f64 * WORLD_WIDTH;
+            let part = Self {
+                min_x: (self.min_x - x_shift).max(-ORIGIN_SHIFT),
+                max_x: (self.max_x - x_shift).min(ORIGIN_SHIFT),
+                ..self
+            };
+            (x_shift, part)
+        })
     }
 }
 
@@ -144,11 +210,10 @@ pub(crate) struct SourceMetadata {
 
 pub(crate) fn zoom_for_tile_size(required_size: f64) -> u8 {
     const MAX_ZOOM: u8 = 24;
-    let world_size = 2.0 * ORIGIN_SHIFT;
 
     // Search from fine -> coarse and return first zoom whose tile edge can cover required size.
     for z in (0..=MAX_ZOOM).rev() {
-        let tile_size = world_size / (1_u32 << z) as f64;
+        let tile_size = WORLD_WIDTH / (1_u32 << z) as f64;
         if tile_size >= required_size {
             return z;
         }
@@ -161,8 +226,8 @@ pub(crate) fn webmerc_to_tile(x: f64, y: f64, z: u8) -> (u32, u32) {
     let n = (1_u32 << z) as f64;
 
     // Clamp to avoid mapping exact world boundary to out-of-range tile index (n).
-    let x_norm = ((x + ORIGIN_SHIFT) / (2.0 * ORIGIN_SHIFT)).clamp(0.0, 1.0 - f64::EPSILON);
-    let y_norm = ((ORIGIN_SHIFT - y) / (2.0 * ORIGIN_SHIFT)).clamp(0.0, 1.0 - f64::EPSILON);
+    let x_norm = ((x + ORIGIN_SHIFT) / WORLD_WIDTH).clamp(0.0, 1.0 - f64::EPSILON);
+    let y_norm = ((ORIGIN_SHIFT - y) / WORLD_WIDTH).clamp(0.0, 1.0 - f64::EPSILON);
 
     let xtile = (x_norm * n).floor() as u32;
     let ytile = (y_norm * n).floor() as u32;
@@ -408,25 +473,9 @@ impl TileMapping {
         lerp(left, right, lu)
     }
 
-    /// Axis-aligned bounding box `(min_x, min_y, max_x, max_y)` of all usable
-    /// cells in source pixel space.
-    pub(crate) fn bbox(&self) -> (f64, f64, f64, f64) {
-        self.usable_cells().flatten().fold(
-            (
-                f64::INFINITY,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                f64::NEG_INFINITY,
-            ),
-            |(min_x, min_y, max_x, max_y), p| {
-                (
-                    min_x.min(p.x),
-                    min_y.min(p.y),
-                    max_x.max(p.x),
-                    max_y.max(p.y),
-                )
-            },
-        )
+    /// Axis-aligned bounding box of all usable cells in source pixel space.
+    pub(crate) fn bbox(&self) -> Bounds {
+        Bounds::of_points(self.usable_cells().flatten())
     }
 }
 
@@ -452,7 +501,7 @@ impl TileBounds {
 
 pub(crate) fn tile_bounds_webmerc(z: u8, x: u32, y: u32) -> TileBounds {
     let n = (1_u32 << z) as f64;
-    let tile_size = (2.0 * ORIGIN_SHIFT) / n;
+    let tile_size = WORLD_WIDTH / n;
 
     let min_x = -ORIGIN_SHIFT + x as f64 * tile_size;
     let max_x = min_x + tile_size;
@@ -547,11 +596,10 @@ mod tests {
 
     #[test]
     fn zoom_for_tile_size_respects_bounds() {
-        let world_size = 2.0 * ORIGIN_SHIFT;
-        assert_eq!(zoom_for_tile_size(world_size), 0);
+        assert_eq!(zoom_for_tile_size(WORLD_WIDTH), 0);
 
-        let tile_size_z10 = world_size / (1_u32 << 10) as f64;
-        let tile_size_z11 = world_size / (1_u32 << 11) as f64;
+        let tile_size_z10 = WORLD_WIDTH / (1_u32 << 10) as f64;
+        let tile_size_z11 = WORLD_WIDTH / (1_u32 << 11) as f64;
         assert_eq!(zoom_for_tile_size(tile_size_z10), 10);
         assert_eq!(zoom_for_tile_size(tile_size_z11 + 1.0), 10);
     }
@@ -588,7 +636,12 @@ mod tests {
         let m = TileMapping::refine(0.125, 512, |u, v| Ok(exact(u, v))).unwrap();
         assert_eq!(m.cells(), 1);
         assert!(dense_max_error(&m, exact) < 1e-9);
-        let (min_x, min_y, max_x, max_y) = m.bbox();
+        let Bounds {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        } = m.bbox();
         assert_close(min_x, 50.0);
         assert_close(max_x, 400.0);
         assert_close(min_y, 20.0);
@@ -668,7 +721,13 @@ mod tests {
             .collect();
         assert_eq!(unusable, [(0, 0), (31, 15), (32, 15), (31, 16), (32, 16)]);
         assert_eq!(m.usable_cells().count(), n * n - 5);
-        assert_eq!(m.bbox(), (0.0, 0.0, 512.0, 512.0));
+        let expected = Bounds {
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: 512.0,
+            max_y: 512.0,
+        };
+        assert_eq!(m.bbox(), expected);
         let p = m.eval(0.3, 0.7);
         assert_close(p.x, 512.0 * 0.3);
         assert_close(p.y, 512.0 * 0.7);

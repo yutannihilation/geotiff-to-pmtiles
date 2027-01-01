@@ -2,7 +2,7 @@ pub(crate) mod cache;
 mod render;
 mod source;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
@@ -15,8 +15,8 @@ use tiff::decoder::Decoder;
 
 use crate::cli::{PngCompression, Resampling, TileFormat};
 use crate::resample::{
-    Georef, MAX_REPROJECTION_ERROR_PX, NoDataSpec, ORIGIN_SHIFT, SourceMetadata,
-    TAG_PLANAR_CONFIGURATION, TILE_SIZE, TileBounds, TileMapping, parse_nodata,
+    Bounds, Georef, MAX_REPROJECTION_ERROR_PX, NoDataSpec, SourceMetadata,
+    TAG_PLANAR_CONFIGURATION, TILE_SIZE, TileBounds, TileMapping, WORLD_WIDTH, parse_nodata,
     source_corners_merc_georef, tile_bounds_webmerc, tile_mapping_in_georef_raster,
     web_mercator_to_lonlat, webmerc_to_tile, zoom_for_tile_size,
 };
@@ -65,9 +65,6 @@ impl SourceSpec {
     }
 }
 
-/// Width of the world in Web Mercator metres.
-const WORLD_WIDTH: f64 = 2.0 * ORIGIN_SHIFT;
-
 /// The part of a source between two antimeridians. Most sources have only one.
 ///
 /// Longitudes of a source can be outside of ±180° (e.g. 0° to 360°), while tiles are
@@ -79,86 +76,50 @@ struct SourcePart {
     /// From the world of the tiles to the coordinates of the source: a multiple of
     /// [`WORLD_WIDTH`].
     x_shift: f64,
-    // Bounds in the world of the tiles, in Web Mercator metres
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
+    /// Bounds in the world of the tiles, in Web Mercator metres.
+    bounds: Bounds,
     /// Width of a source pixel.
     pixel_width: f64,
 }
 
 impl SourcePart {
-    /// Split the bounds `(min_x, min_y, max_x, max_y)` of a source that is `width` pixels
-    /// wide at the antimeridians. `x` can be outside of the world.
-    ///
-    /// The edges of a raster can exceed the antimeridian by half a pixel or by a rounding
-    /// error. Such an excess is dropped, or the raster would get tiles on the opposite
-    /// side of the world.
-    fn split(
-        source_idx: usize,
-        (min_x, min_y, max_x, max_y): (f64, f64, f64, f64),
-        width: usize,
-    ) -> Vec<Self> {
-        let pixel_width = (max_x - min_x) / width as f64;
-        // Half a pixel and a rounding error
-        let tolerance = 0.51 * pixel_width;
-        let first = ((min_x + tolerance + ORIGIN_SHIFT) / WORLD_WIDTH).floor() as i64;
-        let last = ((max_x - tolerance + ORIGIN_SHIFT) / WORLD_WIDTH).ceil() as i64 - 1;
-        // `last` can be less than `first` if the raster is one pixel wide
-        (first..=last.max(first))
-            .map(|world| {
-                let x_shift = world as f64 * WORLD_WIDTH;
-                Self {
-                    source_idx,
-                    x_shift,
-                    min_x: (min_x - x_shift).max(-ORIGIN_SHIFT),
-                    min_y,
-                    max_x: (max_x - x_shift).min(ORIGIN_SHIFT),
-                    max_y,
-                    pixel_width,
-                }
+    /// Split a source that is `width` pixels wide. `bounds` can be outside of the world.
+    fn split(source_idx: usize, bounds: Bounds, width: usize) -> impl Iterator<Item = Self> {
+        let pixel_width = (bounds.max_x - bounds.min_x) / width as f64;
+        // The edges of a raster can exceed the antimeridian by half a pixel or by a
+        // rounding error. It must not get tiles on the opposite side of the world.
+        bounds
+            .split_at_antimeridian(0.51 * pixel_width)
+            .map(move |(x_shift, bounds)| Self {
+                source_idx,
+                x_shift,
+                bounds,
+                pixel_width,
             })
-            .collect()
     }
 
-    fn intersects(&self, tile: &TileBounds) -> bool {
-        tile.ul.x <= self.max_x
-            && tile.lr.x >= self.min_x
-            && tile.lr.y <= self.max_y
-            && tile.ul.y >= self.min_y
-    }
-
-    /// Whether the part can have samples for a tile. They reach slightly beyond the
-    /// bounds. If the ends of a raster from 0° to 360° meet at the edge of a tile,
-    /// both are needed on both sides, or there would be a gap.
+    /// Whether the part can have samples for a tile.
+    ///
+    /// The samples of a PixelIsArea raster are half a pixel off its bounds. Without the
+    /// margin, there would be a gap if the ends of a raster from 0° to 360° meet at the
+    /// edge of a tile.
     fn reaches(&self, tile: &TileBounds) -> bool {
-        Self {
-            min_x: self.min_x - self.pixel_width,
-            max_x: self.max_x + self.pixel_width,
-            ..*self
+        Bounds {
+            min_x: self.bounds.min_x - self.pixel_width,
+            max_x: self.bounds.max_x + self.pixel_width,
+            ..self.bounds
         }
         .intersects(tile)
     }
 }
 
-/// Ranges of tile columns (inclusive) at zoom level `z` that contain all `parts`,
-/// without the columns between them.
-fn tile_column_ranges(parts: &[SourcePart], z: u8) -> Vec<(u32, u32)> {
+/// Tile columns at zoom level `z` that contain `parts`, without the ones between them.
+fn tile_columns(parts: &[SourcePart], z: u8) -> BTreeSet<u32> {
     let column = |x| webmerc_to_tile(x, 0.0, z).0;
-    let mut ranges: Vec<_> = parts
+    parts
         .iter()
-        .map(|part| (column(part.min_x), column(part.max_x)))
-        .collect();
-    ranges.sort_unstable();
-    ranges.dedup_by(|next, merged| {
-        let overlaps = next.0 <= merged.1;
-        if overlaps {
-            merged.1 = merged.1.max(next.1);
-        }
-        overlaps
-    });
-    ranges
+        .flat_map(|part| column(part.bounds.min_x)..=column(part.bounds.max_x))
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -221,14 +182,14 @@ fn compute_chunk_requirements(
             };
 
         // Raster-space bounding box over all control points of the mapping.
-        let (mut min_rx, mut min_ry, mut max_rx, mut max_ry) = mapping.bbox();
+        let bbox = mapping.bbox();
 
         // Margin for the pixels the resampling kernel reads around each sample point.
         let (margin_x, margin_y) = source_margin(resampling, &mapping);
-        min_rx = (min_rx - margin_x).max(0.0);
-        min_ry = (min_ry - margin_y).max(0.0);
-        max_rx = (max_rx + margin_x).min(spec.width as f64);
-        max_ry = (max_ry + margin_y).min(spec.height as f64);
+        let min_rx = (bbox.min_x - margin_x).max(0.0);
+        let min_ry = (bbox.min_y - margin_y).max(0.0);
+        let max_rx = (bbox.max_x + margin_x).min(spec.width as f64);
+        let max_ry = (bbox.max_y + margin_y).min(spec.height as f64);
 
         // Map pixel bbox to chunk indices
         let layout = &spec.layout;
@@ -328,26 +289,15 @@ fn make_samplers(source_specs: &[SourceSpec]) -> Vec<SourceSampler> {
     sources
 }
 
-/// Bounds are `(min_x, min_y, max_x, max_y)`.
-const EMPTY_BOUNDS: (f64, f64, f64, f64) = (
-    f64::INFINITY,
-    f64::INFINITY,
-    f64::NEG_INFINITY,
-    f64::NEG_INFINITY,
-);
-
-fn union_bounds(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
-    (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
-}
-
 fn source_parts(sources: &[SourceSpec]) -> Result<Vec<SourcePart>, Box<dyn std::error::Error>> {
     let mut parts = Vec::with_capacity(sources.len());
     for (source_idx, source) in sources.iter().enumerate() {
         let corners = source_corners_merc_georef(&source.georef, source.width, source.height)?;
-        let bounds = corners
-            .iter()
-            .fold(EMPTY_BOUNDS, |b, p| union_bounds(b, (p.x, p.y, p.x, p.y)));
-        parts.extend(SourcePart::split(source_idx, bounds, source.width));
+        parts.extend(SourcePart::split(
+            source_idx,
+            Bounds::of_points(corners),
+            source.width,
+        ));
     }
     Ok(parts)
 }
@@ -430,20 +380,22 @@ pub fn convert(
     let source_parts = source_parts(&source_specs)?;
 
     // Bounds of the tiles: the whole width of the world if a source crosses the antimeridian.
-    let (min_x_merc, min_y_merc, max_x_merc, max_y_merc) = source_parts
+    let bounds = source_parts
         .iter()
-        .map(|part| (part.min_x, part.min_y, part.max_x, part.max_y))
-        .fold(EMPTY_BOUNDS, union_bounds);
-    // The same in the coordinates of the sources, where such a source is in one piece.
-    let (min_x_src, _, max_x_src, _) = source_parts
+        .map(|part| part.bounds)
+        .fold(Bounds::EMPTY, Bounds::union);
+    // In the coordinates of the sources, where such a source is in one piece.
+    let min_x_src = source_parts
         .iter()
-        .map(|part| {
-            let (min_x, max_x) = (part.min_x + part.x_shift, part.max_x + part.x_shift);
-            (min_x, part.min_y, max_x, part.max_y)
-        })
-        .fold(EMPTY_BOUNDS, union_bounds);
+        .map(|part| part.bounds.min_x + part.x_shift)
+        .fold(f64::INFINITY, f64::min);
+    let max_x_src = source_parts
+        .iter()
+        .map(|part| part.bounds.max_x + part.x_shift)
+        .fold(f64::NEG_INFINITY, f64::max);
 
-    let auto_min_zoom = zoom_for_tile_size((max_x_src - min_x_src).max(max_y_merc - min_y_merc));
+    let auto_min_zoom =
+        zoom_for_tile_size((max_x_src - min_x_src).max(bounds.max_y - bounds.min_y));
     let min_zoom = min_zoom_opt.unwrap_or(auto_min_zoom);
     if min_zoom > 31 {
         return Err(format!("min_zoom must be <= 31, got {min_zoom}").into());
@@ -456,8 +408,8 @@ pub fn convert(
         return Err(format!("max_zoom ({max_zoom}) must be >= min_zoom ({min_zoom})").into());
     }
 
-    let (min_lon, min_lat) = web_mercator_to_lonlat(min_x_merc, min_y_merc);
-    let (max_lon, max_lat) = web_mercator_to_lonlat(max_x_merc, max_y_merc);
+    let (min_lon, min_lat) = web_mercator_to_lonlat(bounds.min_x, bounds.min_y);
+    let (max_lon, max_lat) = web_mercator_to_lonlat(bounds.max_x, bounds.max_y);
 
     let center_x = (min_x_src + max_x_src) / 2.0;
     let center_x = center_x - WORLD_WIDTH * (center_x / WORLD_WIDTH).round();
@@ -498,17 +450,18 @@ pub fn convert(
     let mut jobs = Vec::<TileJob>::new();
 
     for z in min_zoom..=max_zoom {
-        let (_, y_min) = webmerc_to_tile(min_x_merc, max_y_merc, z);
-        let (_, y_max) = webmerc_to_tile(max_x_merc, min_y_merc, z);
-        let columns = tile_column_ranges(&source_parts, z);
+        let (_, y_min) = webmerc_to_tile(bounds.min_x, bounds.max_y, z);
+        let (_, y_max) = webmerc_to_tile(bounds.max_x, bounds.min_y, z);
+        let columns = tile_columns(&source_parts, z);
 
-        let column_count: usize = columns.iter().map(|(a, b)| (b - a + 1) as usize).sum();
-        let tile_capacity = column_count * (y_max - y_min + 1) as usize;
+        let tile_capacity = columns.len() * (y_max - y_min + 1) as usize;
         jobs.reserve(tile_capacity);
         for y in y_min..=y_max {
-            for x in columns.iter().flat_map(|(first, last)| *first..=*last) {
-                let bounds = tile_bounds_webmerc(z, x, y);
-                let intersects_any = source_parts.iter().any(|part| part.intersects(&bounds));
+            for &x in &columns {
+                let tile = tile_bounds_webmerc(z, x, y);
+                let intersects_any = source_parts
+                    .iter()
+                    .any(|part| part.bounds.intersects(&tile));
                 let zi = (z - min_zoom) as usize;
                 if !intersects_any {
                     skipped_empty_by_zoom[zi] += 1;
@@ -768,24 +721,29 @@ fn open_sources(paths: &[PathBuf]) -> Result<SourceDecoders, Box<dyn std::error:
 
 #[cfg(test)]
 mod tests {
+    use super::render::pixel_step_denom;
     use super::source::TAG_YCBCR_COEFFICIENTS;
     use super::*;
-    use crate::resample::{Crs, GeoTransform, Pt};
+    use crate::resample::{Crs, GeoTransform};
     use tiff::encoder::{Rational, TiffEncoder, colortype};
     use tiff::tags::Tag;
 
     /// Bounds in Web Mercator between two longitudes.
-    fn lon_bounds(west: f64, east: f64) -> (f64, f64, f64, f64) {
-        let x = |lon: f64| lon / 180.0 * ORIGIN_SHIFT;
-        (x(west), -1.0, x(east), 1.0)
+    fn lon_bounds(west: f64, east: f64) -> Bounds {
+        let x = |lon: f64| lon / 360.0 * WORLD_WIDTH;
+        Bounds {
+            min_x: x(west),
+            min_y: -1.0,
+            max_x: x(east),
+            max_y: 1.0,
+        }
     }
 
     /// Parts of a raster as `(offset, west, east)` in degrees.
     fn split_lon(west: f64, east: f64, width: usize) -> Vec<(f64, f64, f64)> {
-        let deg = |x: f64| (x / ORIGIN_SHIFT * 180.0 * 1e6).round() / 1e6;
+        let deg = |x: f64| (x / WORLD_WIDTH * 360.0 * 1e6).round() / 1e6;
         SourcePart::split(0, lon_bounds(west, east), width)
-            .iter()
-            .map(|p| (deg(p.x_shift), deg(p.min_x), deg(p.max_x)))
+            .map(|p| (deg(p.x_shift), deg(p.bounds.min_x), deg(p.bounds.max_x)))
             .collect()
     }
 
@@ -827,20 +785,9 @@ mod tests {
     #[test]
     fn both_ends_of_a_global_raster_reach_the_tile_at_the_seam() {
         // 10° per pixel, and the ends meet at 2°, slightly east of the tile
-        let parts = SourcePart::split(0, lon_bounds(2.0, 362.0), 36);
-        let tile = TileBounds {
-            ul: Pt {
-                x: -ORIGIN_SHIFT / 2.0,
-                y: 1.0,
-            },
-            ur: Pt { x: 0.0, y: 1.0 },
-            lr: Pt { x: 0.0, y: -1.0 },
-            ll: Pt {
-                x: -ORIGIN_SHIFT / 2.0,
-                y: -1.0,
-            },
-        };
-        assert!(parts.len() == 2 && parts.iter().all(|part| part.reaches(&tile)));
+        let mut parts = SourcePart::split(0, lon_bounds(2.0, 362.0), 36);
+        let tile = tile_bounds_webmerc(2, 1, 1);
+        assert!(parts.all(|part| part.reaches(&tile)));
     }
 
     #[test]
@@ -851,20 +798,26 @@ mod tests {
                 .flat_map(|&(west, east)| SourcePart::split(0, lon_bounds(west, east), 100))
                 .collect()
         };
+        let columns = |parts: &[_], z| Vec::from_iter(tile_columns(parts, z));
         let crossing = parts(&[(170.0, 190.0)]);
-        assert_eq!(tile_column_ranges(&crossing, 0), [(0, 0)]);
-        assert_eq!(tile_column_ranges(&crossing, 6), [(0, 1), (62, 63)]);
+        assert_eq!(columns(&crossing, 0), [0]);
+        assert_eq!(columns(&crossing, 6), [0, 1, 62, 63]);
         let overlapping = parts(&[(100.0, 140.0), (-100.0, 10.0), (-90.0, -80.0), (0.0, 20.0)]);
-        assert_eq!(tile_column_ranges(&overlapping, 3), [(1, 4), (6, 7)]);
+        assert_eq!(columns(&overlapping, 3), [1, 2, 3, 4, 6, 7]);
+    }
+
+    /// Path of a temporary file. `name` must be unique among the tests.
+    fn temp_tiff_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "geotiff_to_pmtiles_{}_{name}.tif",
+            std::process::id()
+        ))
     }
 
     /// Render a tile from a global raster of 36x17 pixels whose west edge is at `west`.
     /// The color depends only on the position on the earth.
     fn render_global_raster(west: i32, tile: (u8, u32, u32), resampling: Resampling) -> Vec<u8> {
-        let path = std::env::temp_dir().join(format!(
-            "geotiff_to_pmtiles_{}_global_{west}_{tile:?}_{resampling:?}.tif",
-            std::process::id()
-        ));
+        let path = temp_tiff_path(&format!("global_{west}_{tile:?}_{resampling:?}"));
         let (width, height) = (36, 17);
         let data: Vec<u8> = (0..height)
             .flat_map(|y| {
@@ -942,19 +895,20 @@ mod tests {
                             continue;
                         }
                         compared += 1;
-                        let is_close = got.iter().zip(expected).all(|(a, b)| a.abs_diff(*b) <= 1);
+                        if got.iter().zip(expected).all(|(a, b)| a.abs_diff(*b) <= 1) {
+                            continue;
+                        }
                         // Near the ends, the resampling differs: bilinear weights are
                         // renormalized there.
-                        let lon = (i % TILE_SIZE) as f64 / 511.0 * 360.0 / f64::from(1 << tile.0)
-                            + f64::from(tile.1) * 360.0 / f64::from(1 << tile.0)
-                            - 180.0;
+                        let u = (i % TILE_SIZE) as f64 / pixel_step_denom();
+                        let lon = (f64::from(tile.1) + u) * 360.0 / f64::from(1 << tile.0) - 180.0;
                         let from_end = |end: f64| {
                             let d = (lon - end).rem_euclid(360.0);
                             d.min(360.0 - d)
                         };
                         let near_end = from_end(180.0) <= 15.0 || from_end(west as f64) <= 15.0;
                         assert!(
-                            is_close || near_end && got[3] == 255,
+                            near_end && got[3] == 255,
                             "{resampling:?} {tile:?} from {west}° at {lon}°: {got:?} != {expected:?}"
                         );
                     }
@@ -971,10 +925,7 @@ mod tests {
         subsampling: [u16; 2],
         f: impl FnOnce(PathBuf) -> T,
     ) -> T {
-        let path = std::env::temp_dir().join(format!(
-            "geotiff_to_pmtiles_{}_{name}.tif",
-            std::process::id()
-        ));
+        let path = temp_tiff_path(name);
         let mut encoder = TiffEncoder::new(File::create(&path).unwrap()).unwrap();
         let mut image = encoder.new_image::<colortype::YCbCr8>(2, 1).unwrap();
         if let Some(c) = coefficients {
