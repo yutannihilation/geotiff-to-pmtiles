@@ -113,6 +113,8 @@ features are intentionally unsupported to keep the codebase simple:
   (`PlanarConfiguration=1`) is supported. Separate-plane TIFFs
   (`PlanarConfiguration=2`) are rejected at load time. Most GeoTIFF writers
   default to chunky.
+- **Sparse files** — Files in which some tiles or strips are missing, e.g.
+  written by GDAL with `SPARSE_OK=TRUE`, are rejected at load time.
 - **Some kinds of YCbCr color** — Usual JPEG-compressed YCbCr files are
   supported and converted to RGB. YCbCr files are rejected at load time if they
   are not 8-bit, have non-standard `YCbCrCoefficients` (other than ITU-R BT.601),
@@ -122,7 +124,7 @@ features are intentionally unsupported to keep the codebase simple:
   after e.g. near infrared, so the pixels are opaque. Select the bands beforehand,
   e.g. with `gdal_translate -b 1 -b 2 -b 3 -b 5`.
 
-If you encounter one of the first two, convert the file beforehand with GDAL:
+If you encounter one of the first three, convert the file beforehand with GDAL:
 
 ```sh
 # Re-encode to Deflate, chunky layout
