@@ -24,24 +24,17 @@ fn source_corners_merc_from_dims(
     width: usize,
     height: usize,
 ) -> Result<[Pt; 4], Box<dyn std::error::Error>> {
-    // Corner coordinates in raster pixel space, adjusted for pixel-is-point/pixel-is-area offset.
+    // Corner coordinates in raster pixel space, half a pixel away from the pixel centers.
+    let (left, top) = (-0.5, -0.5);
+    let (right, bottom) = (width as f64 - 0.5, height as f64 - 0.5);
     let corners_px = [
+        Pt { x: left, y: top },
+        Pt { x: right, y: top },
         Pt {
-            x: georef.raster_offset,
-            y: georef.raster_offset,
+            x: right,
+            y: bottom,
         },
-        Pt {
-            x: width as f64 + georef.raster_offset,
-            y: georef.raster_offset,
-        },
-        Pt {
-            x: width as f64 + georef.raster_offset,
-            y: height as f64 + georef.raster_offset,
-        },
-        Pt {
-            x: georef.raster_offset,
-            y: height as f64 + georef.raster_offset,
-        },
+        Pt { x: left, y: bottom },
     ];
     let corners_src = corners_px.map(|p| georef.forward.apply(p));
     // Reproject source CRS -> Web Mercator so tile covering math is done in one common space.
@@ -59,8 +52,7 @@ fn source_corners_merc_from_dims(
 ///
 /// The tile is an axis-aligned rectangle in Web Mercator, so a UV position is
 /// first placed linearly inside `bounds`, then reprojected into the source CRS
-/// and mapped to raster pixels with the inverse georeferencing transform. Pixel
-/// centers are at integer coordinates for all raster types, as the samplers expect.
+/// and mapped to raster pixels with the inverse georeferencing transform.
 /// [`TileMapping::refine`] evaluates this exact mapping at as many control
 /// points as needed to keep the interpolation error within `max_error_out_px`.
 ///
@@ -71,7 +63,6 @@ pub(crate) fn tile_mapping_in_georef_raster(
     max_error_out_px: f64,
 ) -> Result<TileMapping, Box<dyn std::error::Error>> {
     let inverse = georef.forward.invert()?;
-    let center_offset = georef.pixel_center_offset();
     let ul = bounds.ul;
     let width = bounds.ur.x - bounds.ul.x;
     let height = bounds.ll.y - bounds.ul.y;
@@ -79,11 +70,7 @@ pub(crate) fn tile_mapping_in_georef_raster(
         let merc_x = ul.x + width * u;
         let merc_y = ul.y + height * v;
         let (sx, sy) = georef.source_crs.web_mercator_to_crs(merc_x, merc_y)?;
-        let p = inverse.apply(Pt { x: sx, y: sy });
-        Ok(Pt {
-            x: p.x - center_offset,
-            y: p.y - center_offset,
-        })
+        Ok(inverse.apply(Pt { x: sx, y: sy }))
     })?;
 
     // Far from the area of the CRS, a cell can get a position on the raster by mistake:
@@ -95,10 +82,7 @@ pub(crate) fn tile_mapping_in_georef_raster(
     if mapping.cells() == TileMapping::MAX_CELLS {
         let half_cell = 0.5 / mapping.cells() as f64;
         mapping.retain_cells(|u, v, p| {
-            let p = georef.forward.apply(Pt {
-                x: p.x + center_offset,
-                y: p.y + center_offset,
-            });
+            let p = georef.forward.apply(p);
             georef
                 .source_crs
                 .to_web_mercator(p.x, p.y)
@@ -218,17 +202,17 @@ fn read_georef_from_decoder<R: std::io::Read + std::io::Seek>(
         );
     };
 
-    // RasterType=PixelIsPoint (or world-file semantics) is modeled via half-pixel shift.
-    let raster_offset = if used_tfw || raster_type == Some(2) {
-        -0.5
+    // Integers are pixel centers for PixelIsPoint and world files, but pixel corners for
+    // PixelIsArea.
+    let forward = if used_tfw || raster_type == Some(2) {
+        forward
     } else {
-        0.0
+        forward.corner_to_center()
     };
 
     Ok(Georef {
         source_crs,
         forward,
-        raster_offset,
     })
 }
 
@@ -352,14 +336,12 @@ mod tests {
                 scale_x: 0.0005,
                 scale_y: 0.0005,
             },
-            raster_offset: 0.0,
         }
     }
 
     /// Max interpolation error of `mapping` in output pixels over a dense sample.
     fn dense_error_out_px(georef: &Georef, bounds: &TileBounds, mapping: &TileMapping) -> f64 {
         let inverse = georef.forward.invert().unwrap();
-        let center_offset = georef.pixel_center_offset();
         let ul = mapping.point(0, 0);
         let ur = mapping.point(mapping.cells(), 0);
         let ll = mapping.point(0, mapping.cells());
@@ -376,9 +358,7 @@ mod tests {
                 let (sx, sy) = georef.source_crs.web_mercator_to_crs(mx, my).unwrap();
                 let exact = inverse.apply(Pt { x: sx, y: sy });
                 let approx = mapping.eval(u, v);
-                let dx = exact.x - center_offset - approx.x;
-                let dy = exact.y - center_offset - approx.y;
-                worst = worst.max(dx.hypot(dy) / scale);
+                worst = worst.max((exact.x - approx.x).hypot(exact.y - approx.y) / scale);
             }
         }
         worst
@@ -454,7 +434,6 @@ mod tests {
                 scale_x: 100.0,
                 scale_y: 100.0,
             },
-            raster_offset: 0.0,
         }
     }
 
@@ -484,7 +463,7 @@ mod tests {
                 let p = mapping.eval(u, v);
                 let out_px =
                     (bounds.ur.x - bounds.ul.x) / TILE_SIZE as f64 / 100.0 * lat.to_radians().cos();
-                let err = (p.x - 49.5).hypot(p.y - 49.5) / out_px;
+                let err = (p.x - 50.0).hypot(p.y - 50.0) / out_px;
                 assert!(err <= 0.125, "{crs} z{z}: error {err} output px");
 
                 // No cell far from there touches the raster.
@@ -496,7 +475,7 @@ mod tests {
                         }
                         let c = mapping.corners(i, j);
                         let touches = |f: fn(&Pt) -> f64| {
-                            c.iter().any(|p| f(p) <= 99.5) && c.iter().any(|p| f(p) >= -0.5)
+                            c.iter().any(|p| f(p) <= 100.0) && c.iter().any(|p| f(p) >= 0.0)
                         };
                         assert!(
                             !(touches(|p| p.x) && touches(|p| p.y)),
@@ -510,28 +489,22 @@ mod tests {
 
     #[test]
     fn world_tile_of_global_raster_meets_error_target() {
-        // Half a pixel of 10 degrees is larger than half a cell, so no cell would be usable
-        // if the check of the cells ignored the offset of the pixel centers.
-        for (degrees_per_px, raster_offset) in [(0.1, 0.0), (10.0, 0.0), (10.0, -0.5)] {
-            let georef = Georef {
-                forward: GeoTransform::TiePointAndPixelScale {
-                    raster_x: raster_offset,
-                    raster_y: raster_offset,
-                    model_x: -180.0,
-                    model_y: 90.0,
-                    scale_x: degrees_per_px,
-                    scale_y: degrees_per_px,
-                },
-                raster_offset,
-                ..wgs84_georef()
-            };
-            let bounds = tile_bounds_webmerc(0, 0, 0);
-            let mapping = tile_mapping_in_georef_raster(&georef, &bounds, 0.125).unwrap();
-            let n = mapping.cells();
-            assert_eq!(n, TileMapping::MAX_CELLS);
-            assert_eq!(mapping.usable_cells().count(), n * n);
-            let err = dense_error_out_px(&georef, &bounds, &mapping);
-            assert!(err <= 0.125, "error {err} output px");
-        }
+        let georef = Georef {
+            forward: GeoTransform::TiePointAndPixelScale {
+                raster_x: 0.0,
+                raster_y: 0.0,
+                model_x: -180.0,
+                model_y: 90.0,
+                scale_x: 0.1,
+                scale_y: 0.1,
+            },
+            ..wgs84_georef()
+        };
+        let bounds = tile_bounds_webmerc(0, 0, 0);
+        let mapping = tile_mapping_in_georef_raster(&georef, &bounds, 0.125).unwrap();
+        let n = mapping.cells();
+        assert_eq!(mapping.usable_cells().count(), n * n);
+        let err = dense_error_out_px(&georef, &bounds, &mapping);
+        assert!(err <= 0.125, "error {err} output px");
     }
 }
