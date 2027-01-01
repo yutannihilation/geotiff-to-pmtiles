@@ -121,9 +121,11 @@ which positions are bilinearly interpolated.
 - grayscale value (`0`, `-9999`, `nan`)
 - RGB triplet (`255,255,255`)
 
-Without `--nodata`, the `GDAL_NODATA` tags are used if they agree. A value that the sample type of the file can't have (e.g. `-9999` for 8-bit) is ignored with a warning.
+Without `--nodata`, the `GDAL_NODATA` tags are used if they agree. Values that differ only in precision, e.g. of a 32-bit and a 64-bit float file, agree. A value that the sample type of the file can't have (e.g. `-9999` for 8-bit) is ignored with a warning.
 
-Nodata is matched once when a chunk is decoded, with the original samples before they are scaled to 8 bits. Different values can have the same 8-bit value, so matching after scaling would also hit valid pixels. For floats, the nodata value is rounded to the precision of the samples first. NaN has no color, so it is always nodata.
+Nodata is matched once when a chunk is decoded, with the original samples before they are scaled to 8 bits. Different values can have the same 8-bit value, so matching after scaling would also hit valid pixels. For floats, the nodata value is rounded to the precision of the samples first. Like in GDAL, it is also clamped for 16-bit floats, which makes it `-65504` if it is the minimum of 32-bit floats. NaN has no color, so it is always nodata.
+
+The `tiff` crate inverts the samples if 0 is white (`PhotometricInterpretation`). If they are not 8-bit, this is undone before nodata matching and scaling, so that `--nodata` and `--range` are values of the input file. The 8-bit result is inverted instead.
 
 Matched nodata pixels are treated as transparent (`alpha=0`) and excluded from interpolation.
 
