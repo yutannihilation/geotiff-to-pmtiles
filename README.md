@@ -25,19 +25,30 @@ Arguments:
   <INPUT>...  Input GeoTIFF path(s) and/or glob pattern(s) (e.g. data/*.tif data/a.tif)
 
 Options:
-  -o, --output <OUTPUT>          Output PMTiles path [default: out.pmtiles]
-      --src-crs <SRC_CRS>        Source CRS as an EPSG code (e.g. "EPSG:4326") or a PROJ string. Overrides the CRS of the input files
-      --nodata <NODATA>          NoData value, e.g. "0" or "255,255,255"
-      --min-zoom <MIN_ZOOM>      Minimum zoom level. If omitted, it is auto-determined
-      --max-zoom <MAX_ZOOM>      Maximum zoom level. If omitted, defaults to min_zoom + 3
-      --resampling <RESAMPLING>  Resampling method [default: average] [possible values: nearest, bilinear, average]
-      --tile-format <TILE_FORMAT>  Tile image format [default: avif] [possible values: avif, png, webp-lossless, webp-lossy]
-      --cache-mb <CACHE_MB>      Global chunk cache size in MiB for TIFF partial reads [default: 128]
-      --quality <AVIF_QUALITY>   AVIF quality in the range 1..=100 (higher is better quality, larger files) [default: 55]
-      --speed <AVIF_SPEED>       AVIF speed in the range 1..=10 (lower is slower but better compression) [default: 4]
-      --png-compression <PNG_COMPRESSION>  PNG compression preset [default: default] [possible values: fast, default, best]
-      --webp-quality <WEBP_QUALITY>  WebP quality for lossy mode (1..=100) [default: 75]
-  -h, --help                     Print help
+  -o, --output <OUTPUT>
+          Output PMTiles path [default: out.pmtiles]
+      --src-crs <SRC_CRS>
+          Source CRS as an EPSG code (e.g. "EPSG:4326") or a PROJ string. Overrides the CRS of the input files
+      --nodata <NODATA>
+          NoData value, e.g. "0" or "255,255,255"
+      --min-zoom <MIN_ZOOM>
+          Minimum zoom level. If omitted, it is auto-determined
+      --max-zoom <MAX_ZOOM>
+          Maximum zoom level. If omitted, defaults to min_zoom + 3
+      --resampling <RESAMPLING>
+          Resampling method [default: average] [possible values: nearest, bilinear, average]
+      --tile-format <TILE_FORMAT>
+          Tile image format [default: avif] [possible values: avif, png, webp-lossless, webp-lossy]
+      --quality <AVIF_QUALITY>
+          AVIF quality in the range 1..=100 (higher is better quality, larger files). Ignored for PNG [default: 55]
+      --speed <AVIF_SPEED>
+          AVIF speed in the range 1..=10 (lower is slower but better compression). Ignored for PNG [default: 4]
+      --png-compression <PNG_COMPRESSION>
+          PNG compression preset. Ignored for other formats [default: balanced] [possible values: fast, balanced, high]
+      --webp-quality <WEBP_QUALITY>
+          WebP quality for lossy mode in the range 1..=100 (higher is better quality, larger files). Ignored for other formats [default: 75]
+  -h, --help
+          Print help
 ```
 
 ### Examples
