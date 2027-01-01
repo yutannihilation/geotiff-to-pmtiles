@@ -19,6 +19,10 @@
 
 - Add `--resampling average`, which averages all source pixels covered by each output pixel. It avoids aliasing at zoom levels where the source is downsampled and equals `bilinear` where the source is upsampled.
 
+### Performance improvements
+
+- TIFF chunks are now decoded in parallel, which makes the conversion of compressed files faster. Chunks that are needed again shortly after are no longer decoded again. ([#69](https://github.com/yutannihilation/geotiff-to-pmtiles/issues/69))
+
 ### Bug fixes
 
 - PixelIsArea rasters, i.e. most GeoTIFFs, are no longer shifted by half a source pixel to the upper left (north-west). This changes the output of nearly all inputs. PixelIsPoint rasters and inputs georeferenced with a world file were already placed correctly.
