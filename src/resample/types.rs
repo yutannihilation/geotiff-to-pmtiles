@@ -5,6 +5,14 @@ use super::Crs;
 /// Half of the width of the world in Web Mercator metres, i.e. x of 180°.
 pub(crate) const ORIGIN_SHIFT: f64 = 20_037_508.342_789_244;
 
+/// Width of the world in Web Mercator metres.
+pub(crate) const WORLD_WIDTH: f64 = 2.0 * ORIGIN_SHIFT;
+
+/// The equivalent of a Web Mercator `x` nearest to `reference`.
+pub(crate) fn nearest_x(x: f64, reference: f64) -> f64 {
+    x + WORLD_WIDTH * ((reference - x) / WORLD_WIDTH).round()
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Pt {
     pub(crate) x: f64,

@@ -6,7 +6,7 @@ This document describes the current conversion/resampling strategy used by `geot
 
 1. Expand input path(s): a single file or a glob pattern.
 2. Load each raster and georeference transform.
-3. Reproject source corners into Web Mercator (`EPSG:3857`).
+3. Reproject source edges into Web Mercator (`EPSG:3857`).
 4. Build tile coverage from union extent.
 5. For each tile, build a piecewise-bilinear tile → source raster mapping (see below).
 6. Render a `512x512` RGBA image.
@@ -31,6 +31,14 @@ CRS is read from `GeoKeyDirectoryTag`; when missing, `--src-crs` is required.
   the antimeridians, and each part is moved by a multiple of 360° to where the tiles are.
   To render a tile, its bounds are moved back. A tile that needs several parts (e.g. the one
   with the seam of a 0° to 360° raster) gets a mapping for each, as if they were different sources.
+- Most projected CRSs have the same coordinates for longitudes that differ by 360°, and the
+  inverse projection returns longitudes within ±180°, which jump at the antimeridian. To get
+  continuous bounds, the edge of the raster is followed in 64 steps per side, and each
+  longitude is moved by a multiple of 360° to be closest to the previous one. Tile bounds are
+  not moved back for these CRSs, and a source is used only once per tile.
+- A raster that contains a pole (e.g. EPSG:3031) has no such continuous range. Its bounds are
+  the whole width of the world and reach to the pole. The same applies if the range is 360°
+  or more.
 - An excess of half a pixel or less is not a part of its own.
 - The base zoom is chosen from the extent before the split, so a small raster across the
   antimeridian doesn't start at z0.

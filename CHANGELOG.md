@@ -25,6 +25,8 @@
 - Tiles at low zoom levels are no longer missing for sources in a projected CRS (e.g. z0 and z1 for UTM). Only the parts of a tile that the CRS can't represent are left out. ([#50](https://github.com/yutannihilation/geotiff-to-pmtiles/issues/50))
 - Sources in some projected CRSs (e.g. EPSG:2056, EPSG:3832) no longer appear a second time on the other side of the world at z0.
 - Rasters in degrees (or Web Mercator) with longitudes above 180° or below -180°, e.g. from 0° to 360° or from 170° to 190°, are now converted completely. Previously, the part beyond the antimeridian was missing. If a raster crosses the antimeridian, the bounds in the PMTiles header are -180° to 180°. ([#56](https://github.com/yutannihilation/geotiff-to-pmtiles/issues/56))
+- Rasters in a projected CRS that cross the antimeridian (e.g. EPSG:3832 from 170° to 190°, or UTM zones 1 and 60) or contain a pole (e.g. EPSG:3031) now get the right tiles, bounds and default zoom levels. Previously, the bounds covered the longitudes where the raster is not.
+- The bounds of rasters in a projected CRS now include the middle of the edges, not only the corners. Previously, tiles could be missing at an edge that is curved in Web Mercator.
 - GeoTIFFs with a custom projection (without an EPSG code) are now a clear error. Previously, projected coordinates were treated as degrees.
 - GeoTIFFs with YCbCr color (mostly JPEG-compressed) are now converted with correct colors. Previously, Y, Cb and Cr were treated as R, G and B. Uncommon kinds of YCbCr that cannot be converted are an error.
 

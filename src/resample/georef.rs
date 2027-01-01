@@ -1,7 +1,10 @@
 use tiff::decoder::Decoder;
 use tiff::tags::Tag;
 
-use super::{Crs, GeoTransform, Georef, Pt, TILE_SIZE, TileBounds, TileMapping};
+use super::{
+    Crs, GeoTransform, Georef, ORIGIN_SHIFT, Pt, TILE_SIZE, TileBounds, TileMapping, WORLD_WIDTH,
+    lerp, nearest_x,
+};
 
 // Well-known TIFF/GeoTIFF tag IDs not defined in the `tiff` crate.
 pub(crate) const TAG_PLANAR_CONFIGURATION: Tag = Tag::Unknown(284);
@@ -11,48 +14,116 @@ const TAG_MODEL_TRANSFORMATION: Tag = Tag::Unknown(34264);
 const TAG_GEO_KEY_DIRECTORY: Tag = Tag::Unknown(34735);
 const TAG_GDAL_NODATA: Tag = Tag::Unknown(42113);
 
-/// Corners of a raster in Web Mercator. They can be outside of the world, e.g. if the
-/// longitudes of the raster are from 0° to 360°.
-pub(crate) fn source_corners_merc_georef(
+/// Number of points per edge of a raster in [`source_bounds_merc`].
+const EDGE_STEPS: usize = 64;
+
+/// `y` in Web Mercator that is a few centimetres from the pole. The longitude has no
+/// meaning there.
+const NEAR_POLE_Y: f64 = 20.0 * 6378137.0;
+
+/// Bounds `(min_x, min_y, max_x, max_y)` of a raster in Web Mercator. `x` can be outside
+/// of the world, e.g. if the longitudes of the raster are from 170° to 190°.
+///
+/// Most projected CRSs return longitudes within ±180°, which jump where the raster crosses
+/// the antimeridian. They are made continuous by following the edge of the raster. If that
+/// is impossible because the raster contains a pole, or if it goes around the world, the
+/// bounds are the whole width of the world.
+pub(crate) fn source_bounds_merc(
     georef: &Georef,
     width: usize,
     height: usize,
-) -> Result<[Pt; 4], Box<dyn std::error::Error>> {
-    source_corners_merc_from_dims(georef, width, height)
+) -> Result<(f64, f64, f64, f64), Box<dyn std::error::Error>> {
+    let crs = &georef.source_crs;
+    let wraps = crs.wraps_longitudes();
+    // Without wrapping, the edges are parallel to meridians and parallels, or the raster is
+    // rotated. The corners are the extremes in both cases.
+    let steps = if wraps { EDGE_STEPS } else { 1 };
+    // Corner coordinates in raster pixel space, adjusted for pixel-is-point/pixel-is-area offset.
+    let (left, top) = (georef.raster_offset, georef.raster_offset);
+    let (right, bottom) = (left + width as f64, top + height as f64);
+    let corners =
+        [(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x, y)| Pt { x, y });
+
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut first_and_last_x = None;
+    for (i, step) in (0..4).flat_map(|i| (0..steps).map(move |step| (i, step))) {
+        let t = step as f64 / steps as f64;
+        let p = georef
+            .forward
+            .apply(lerp(corners[i], corners[(i + 1) % 4], t));
+        let (mut x, y) = match crs.to_web_mercator(p.x, p.y) {
+            Ok(p) => p,
+            Err(e) if step == 0 => return Err(e),
+            Err(_) => continue,
+        };
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+        if wraps {
+            if y.abs() > NEAR_POLE_Y {
+                continue;
+            }
+            let (first, last) = first_and_last_x.unwrap_or((x, x));
+            x = nearest_x(x, last);
+            first_and_last_x = Some((first, x));
+        }
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+    }
+    if !wraps {
+        return Ok((min_x, min_y, max_x, max_y));
+    }
+
+    let (first, last) = first_and_last_x.ok_or("raster is at a pole")?;
+    // Around a pole, the longitude doesn't come back to where it started.
+    let is_closed = (nearest_x(first, last) - first).abs() < ORIGIN_SHIFT;
+    let mut all_longitudes = !is_closed || max_x - min_x >= WORLD_WIDTH;
+    for pole_y in [-f64::MAX, f64::MAX] {
+        if contains_pole(georef, pole_y, corners[0], corners[2])? {
+            all_longitudes = true;
+            min_y = min_y.min(pole_y.clamp(-ORIGIN_SHIFT, ORIGIN_SHIFT));
+            max_y = max_y.max(pole_y.clamp(-ORIGIN_SHIFT, ORIGIN_SHIFT));
+        }
+    }
+    if all_longitudes {
+        return Ok((-ORIGIN_SHIFT, min_y, ORIGIN_SHIFT, max_y));
+    }
+    // Inputs that are adjacent in the same CRS should be adjacent here as well.
+    let center = (min_x + max_x) / 2.0;
+    let shift = nearest_x(center, crs.central_meridian()) - center;
+    Ok((min_x + shift, min_y, max_x + shift, max_y))
 }
 
-fn source_corners_merc_from_dims(
+/// Whether the pole at `pole_y` in Web Mercator is inside of a raster, not only on its edge.
+///
+/// This is false if the pole is a line in the projection. Such a raster has only the
+/// longitudes that its edge has.
+fn contains_pole(
     georef: &Georef,
-    width: usize,
-    height: usize,
-) -> Result<[Pt; 4], Box<dyn std::error::Error>> {
-    // Corner coordinates in raster pixel space, adjusted for pixel-is-point/pixel-is-area offset.
-    let corners_px = [
-        Pt {
-            x: georef.raster_offset,
-            y: georef.raster_offset,
-        },
-        Pt {
-            x: width as f64 + georef.raster_offset,
-            y: georef.raster_offset,
-        },
-        Pt {
-            x: width as f64 + georef.raster_offset,
-            y: height as f64 + georef.raster_offset,
-        },
-        Pt {
-            x: georef.raster_offset,
-            y: height as f64 + georef.raster_offset,
-        },
-    ];
-    let corners_src = corners_px.map(|p| georef.forward.apply(p));
-    // Reproject source CRS -> Web Mercator so tile covering math is done in one common space.
-    let mut out = [Pt { x: 0.0, y: 0.0 }; 4];
-    for (i, p) in corners_src.iter().enumerate() {
-        let (x, y) = georef.source_crs.to_web_mercator(p.x, p.y)?;
-        out[i] = Pt { x, y };
+    pole_y: f64,
+    upper_left: Pt,
+    lower_right: Pt,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    // In pixels
+    const TOLERANCE: f64 = 1e-3;
+    let inverse = georef.forward.invert()?;
+    let mut first = None;
+    for lon in [-90.0, 0.0, 120.0] {
+        let x = lon / 180.0 * ORIGIN_SHIFT;
+        let Ok((x, y)) = georef.source_crs.web_mercator_to_crs(x, pole_y) else {
+            return Ok(false);
+        };
+        let p = inverse.apply(Pt { x, y });
+        let first = *first.get_or_insert(p);
+        let is_inside = p.x > upper_left.x + TOLERANCE
+            && p.x < lower_right.x - TOLERANCE
+            && p.y > upper_left.y + TOLERANCE
+            && p.y < lower_right.y - TOLERANCE;
+        if !is_inside || (p.x - first.x).hypot(p.y - first.y) > TOLERANCE {
+            return Ok(false);
+        }
     }
-    Ok(out)
+    Ok(true)
 }
 
 /// Build the tile → source raster mapping for one output tile.
@@ -64,6 +135,9 @@ fn source_corners_merc_from_dims(
 /// points as needed to keep the interpolation error within `max_error_out_px`.
 ///
 /// Parts of the tile that the source CRS can't represent are left out.
+///
+/// `bounds` can be outside of the world only if the source CRS has coordinates there, i.e.
+/// not if [`Crs::wraps_longitudes`].
 pub(crate) fn tile_mapping_in_georef_raster(
     georef: &Georef,
     bounds: &TileBounds,
@@ -330,7 +404,7 @@ fn geokey_short(data: &[u16], target_key: u16) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resample::{tile_bounds_webmerc, webmerc_to_tile};
+    use crate::resample::{tile_bounds_webmerc, web_mercator_to_lonlat, webmerc_to_tile};
 
     fn wgs84_georef() -> Georef {
         Georef {
@@ -443,6 +517,117 @@ mod tests {
                 scale_y: 100.0,
             },
             raster_offset: 0.0,
+        }
+    }
+
+    /// Raster of 200x200 px whose upper-left and lower-right corners are at the given
+    /// coordinates, in km for a projected CRS.
+    fn georef_km(crs: &str, (left, top): (f64, f64), (right, bottom): (f64, f64)) -> Georef {
+        Georef {
+            source_crs: Crs::parse(crs).unwrap(),
+            forward: GeoTransform::TiePointAndPixelScale {
+                raster_x: 0.0,
+                raster_y: 0.0,
+                model_x: left * 1000.0,
+                model_y: top * 1000.0,
+                scale_x: (right - left) * 5.0,
+                scale_y: (top - bottom) * 5.0,
+            },
+            raster_offset: 0.0,
+        }
+    }
+
+    /// [`source_bounds_merc`] in degrees: west, south, east, north.
+    fn bounds_lonlat(georef: &Georef) -> [f64; 4] {
+        let (min_x, min_y, max_x, max_y) = source_bounds_merc(georef, 200, 200).unwrap();
+        let (west, south) = web_mercator_to_lonlat(min_x, min_y);
+        let (east, north) = web_mercator_to_lonlat(max_x, max_y);
+        [west, south, east, north]
+    }
+
+    #[test]
+    fn bounds_are_continuous_across_the_antimeridian() {
+        // x of a longitude in EPSG:3832 (Mercator, 150°E)
+        let x = |lon: f64| (lon - 150.0).to_radians() * 6378.137;
+        let pdc = |west, east| georef_km("EPSG:3832", (x(west), 2000.0), (x(east), -2000.0));
+        for (name, georef, west, east) in [
+            ("3832", pdc(170.0, 190.0), 170.0, 190.0),
+            ("3832, east of it", pdc(185.0, 190.0), 185.0, 190.0),
+            ("3832, wider than 180°", pdc(-20.0, 320.0), -20.0, 320.0),
+            // Around the world. Half a pixel more must not matter.
+            ("3832, world", pdc(-30.0, 330.0), -30.0, 330.0),
+            ("3832, beyond", pdc(-30.9, 330.9), -180.0, 180.0),
+            // 200-400 km from the central meridian, 0-500 km north. Expected values are from PROJ.
+            (
+                "UTM 60",
+                georef_km("EPSG:32660", (700.0, 500.0), (900.0, 0.0)),
+                178.79705,
+                180.60345,
+            ),
+            (
+                "UTM 1",
+                georef_km("EPSG:32601", (100.0, 500.0), (300.0, 0.0)),
+                -180.60345,
+                -178.79705,
+            ),
+            // Polar, next to the pole
+            (
+                "3031",
+                georef_km("EPSG:3031", (-500.0, -100.0), (500.0, -1100.0)),
+                180.0 - 78.69007,
+                180.0 + 78.69007,
+            ),
+            // The pole is at a corner.
+            (
+                "3413",
+                georef_km("EPSG:3413", (-1000.0, 1000.0), (0.0, 0.0)),
+                -225.0,
+                -135.0,
+            ),
+        ] {
+            let [w, _, e, _] = bounds_lonlat(&georef);
+            assert!(
+                (w - west).abs() < 1e-4 && (e - east).abs() < 1e-4,
+                "{name}: {w} to {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounds_include_the_middle_of_the_edges() {
+        // The top edge is closest to the pole in the middle. Expected values are from PROJ.
+        let georef = georef_km("EPSG:3413", (-500.0, -100.0), (500.0, -1100.0));
+        let [_, south, _, north] = bounds_lonlat(&georef);
+        assert!((north - 89.07689).abs() < 1e-4, "{north}");
+        assert!((south - 78.87943).abs() < 1e-4, "{south}");
+    }
+
+    #[test]
+    fn bounds_of_a_raster_around_a_pole_are_all_longitudes() {
+        for (crs, center, north) in [
+            ("EPSG:3031", (0.0, 0.0), false),
+            ("EPSG:3413", (0.0, 0.0), true),
+            // The pole is not in the center
+            ("EPSG:3413", (900.0, -950.0), true),
+            // 1 px from the edge
+            ("EPSG:3413", (990.0, 0.0), true),
+            // Lambert azimuthal equal-area
+            ("EPSG:3575", (0.0, 300.0), true),
+            // Lambert conic, which has a gap behind the pole
+            ("EPSG:3347", (6200.0, 5600.0), true),
+        ] {
+            let (x, y) = center;
+            let georef = georef_km(crs, (x - 1000.0, y + 1000.0), (x + 1000.0, y - 1000.0));
+            let [w, s, e, n] = bounds_lonlat(&georef);
+            assert!(
+                (w + 180.0).abs() < 1e-9 && (e - 180.0).abs() < 1e-9,
+                "{crs}"
+            );
+            let (pole, other) = if north { (n, s) } else { (-s, -n) };
+            assert!(
+                pole > 85.05 && (60.0..85.0).contains(&other),
+                "{crs}: {s} to {n}"
+            );
         }
     }
 
