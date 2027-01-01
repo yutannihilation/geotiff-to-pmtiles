@@ -17,15 +17,20 @@ const TAG_GDAL_NODATA: Tag = Tag::Unknown(42113);
 /// Number of points per edge of a raster in [`source_bounds_merc`].
 const EDGE_STEPS: usize = 64;
 
-/// `y` in Web Mercator that is a few centimetres from the pole. The longitude has no
-/// meaning there.
-const NEAR_POLE_Y: f64 = 20.0 * EARTH_RADIUS;
+/// How far inside of the edge [`source_bounds_merc`] follows it, as a fraction of the
+/// distance to the center.
+const EDGE_INSET: f64 = 1e-3;
+
+/// `y` in Web Mercator that is about 12 km from the pole. The longitude can be meaningless
+/// from there: at the pole itself, or where a datum shift moves it by a large angle.
+const NEAR_POLE_Y: f64 = 7.0 * EARTH_RADIUS;
 
 /// Bounds `(min_x, min_y, max_x, max_y)` of a raster in Web Mercator. `x` can be outside
 /// of the world, e.g. if the longitudes of the raster are from 170° to 190°.
 ///
 /// Most projected CRSs return longitudes within ±180°, which jump where the raster crosses
-/// the antimeridian. They are made continuous by following the edge of the raster. If that
+/// the antimeridian. They are made continuous by following the edge of the raster, slightly
+/// inside of it: if a pole is on the edge, the longitude jumps by 180° there. If that
 /// is impossible because the raster contains a pole, or if it goes around the world, the
 /// bounds are the whole width of the world.
 pub(crate) fn source_bounds_merc(
@@ -44,15 +49,21 @@ pub(crate) fn source_bounds_merc(
     let corners =
         [(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x, y)| Pt { x, y });
 
+    let center = lerp(corners[0], corners[2], 0.5);
+    let inset = |p: Pt| lerp(p, center, EDGE_INSET);
+    let to_web_mercator = |p: Pt| {
+        let p = georef.forward.apply(p);
+        crs.to_web_mercator(p.x, p.y)
+    };
+
     let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    // On the path inside of the edge
     let mut first_and_last_x = None;
     for (i, step) in (0..4).flat_map(|i| (0..steps).map(move |step| (i, step))) {
         let t = step as f64 / steps as f64;
-        let p = georef
-            .forward
-            .apply(lerp(corners[i], corners[(i + 1) % 4], t));
-        let (mut x, y) = match crs.to_web_mercator(p.x, p.y) {
+        let p = lerp(corners[i], corners[(i + 1) % 4], t);
+        let (mut x, y) = match to_web_mercator(p) {
             Ok(p) => p,
             Err(e) if step == 0 => return Err(e),
             Err(_) => continue,
@@ -60,12 +71,15 @@ pub(crate) fn source_bounds_merc(
         min_y = min_y.min(y);
         max_y = max_y.max(y);
         if wraps {
-            if y.abs() > NEAR_POLE_Y {
-                continue;
-            }
-            let (first, last) = first_and_last_x.unwrap_or((x, x));
-            x = nearest_x(x, last);
-            first_and_last_x = Some((first, x));
+            let (inner_x, _) = to_web_mercator(inset(p)).unwrap_or((x, y));
+            let (first, last) = first_and_last_x.unwrap_or((inner_x, inner_x));
+            let inner_x = nearest_x(inner_x, last);
+            first_and_last_x = Some((first, inner_x));
+            x = if y.abs() > NEAR_POLE_Y {
+                inner_x
+            } else {
+                nearest_x(x, inner_x)
+            };
         }
         min_x = min_x.min(x);
         max_x = max_x.max(x);
@@ -74,12 +88,12 @@ pub(crate) fn source_bounds_merc(
         return Ok((min_x, min_y, max_x, max_y));
     }
 
-    let (first, last) = first_and_last_x.ok_or("raster is at a pole")?;
+    let (first, last) = first_and_last_x.expect("the corners are on the path");
     // Around a pole, the longitude doesn't come back to where it started.
     let is_closed = (last - first).abs() < ORIGIN_SHIFT;
     let mut all_longitudes = !is_closed || max_x - min_x >= WORLD_WIDTH;
     for pole_y in [-f64::MAX, f64::MAX] {
-        if contains_pole(georef, pole_y, corners[0], corners[2])? {
+        if contains_pole(georef, pole_y, inset(corners[0]), inset(corners[2]))? {
             all_longitudes = true;
             let edge_y = ORIGIN_SHIFT.copysign(pole_y);
             min_y = min_y.min(edge_y);
@@ -95,7 +109,7 @@ pub(crate) fn source_bounds_merc(
     Ok((min_x + shift, min_y, max_x + shift, max_y))
 }
 
-/// Whether the pole at `pole_y` in Web Mercator is inside of a raster, not only on its edge.
+/// Whether the pole at `pole_y` in Web Mercator is inside of a rectangle in raster pixels.
 ///
 /// This is false if the pole is a line in the projection. Such a raster has only the
 /// longitudes that its edge has.
@@ -116,10 +130,8 @@ fn contains_pole(
         };
         let p = inverse.apply(Pt { x, y });
         let first = *first.get_or_insert(p);
-        let is_inside = p.x > upper_left.x + TOLERANCE
-            && p.x < lower_right.x - TOLERANCE
-            && p.y > upper_left.y + TOLERANCE
-            && p.y < lower_right.y - TOLERANCE;
+        let is_inside = (upper_left.x..lower_right.x).contains(&p.x)
+            && (upper_left.y..lower_right.y).contains(&p.y);
         if !is_inside || (p.x - first.x).hypot(p.y - first.y) > TOLERANCE {
             return Ok(false);
         }
@@ -582,6 +594,62 @@ mod tests {
                 (w - west).abs() < 1e-4 && (e - east).abs() < 1e-4,
                 "{name}: {w} to {e}"
             );
+        }
+    }
+
+    #[test]
+    fn bounds_with_a_pole_on_the_edge_are_half_of_the_world() {
+        for crs in ["EPSG:3413", "EPSG:3031"] {
+            // In the middle of an edge, and elsewhere
+            for (a, b) in [(-1000.0, 1000.0), (-700.0, 1300.0)] {
+                for (upper_left, lower_right) in [
+                    ((a, 0.0), (b, -2000.0)),
+                    ((a, 2000.0), (b, 0.0)),
+                    ((0.0, b), (2000.0, a)),
+                    ((-2000.0, b), (0.0, a)),
+                ] {
+                    let georef = georef_km(crs, upper_left, lower_right);
+                    let [w, _, e, _] = bounds_lonlat(&georef);
+                    assert!(
+                        (e - w - 180.0).abs() < 1e-4,
+                        "{crs} {upper_left:?} {lower_right:?}: {w} to {e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_from_pole_to_pole_are_continuous_if_the_poles_are_lines() {
+        for (lon_0, shift) in [
+            (10.0, "+nadgrids=@null"),
+            (150.0, "+nadgrids=@null"),
+            (180.0, "+nadgrids=@null"),
+            (0.0, "+towgs84=-146,507,680"),
+            (150.0, "+towgs84=-146,507,680"),
+        ] {
+            let crs = format!("+proj=eqc +lon_0={lon_0} +R=6378137 {shift}");
+            let km = |degrees: f64| degrees.to_radians() * EARTH_RADIUS / 1000.0;
+            for (west, east) in [(-100.0, 100.0), (-170.0, -20.0), (-180.0, 180.0)] {
+                for (north, south) in [(90.0, -90.0), (90.0, 10.0), (-10.0, -90.0)] {
+                    let georef = georef_km(&crs, (km(west), km(north)), (km(east), km(south)));
+                    let [w, _, e, _] = bounds_lonlat(&georef);
+                    let name = format!("{crs} {west} to {east}, {north} to {south}");
+                    // A datum shift moves longitudes by several degrees near the poles.
+                    let tolerance = if shift.starts_with("+towgs84") {
+                        8.0
+                    } else {
+                        1e-4
+                    };
+                    assert!(
+                        (e - w - (east - west)).abs() < 2.0 * tolerance,
+                        "{name}: {w} to {e}"
+                    );
+                    if east - west < 360.0 {
+                        assert!((w - west - lon_0).abs() < tolerance, "{name}: {w} to {e}");
+                    }
+                }
+            }
         }
     }
 

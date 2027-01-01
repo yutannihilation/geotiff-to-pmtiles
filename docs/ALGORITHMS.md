@@ -25,6 +25,7 @@ CRS is read from `GeoKeyDirectoryTag`; when missing, `--src-crs` is required.
 ## Tile Selection
 
 - Minimum/base zoom is chosen so one tile edge is at least the largest side of the source union extent.
+- The extent beyond ±85.05° of latitude, where there are no tiles, doesn't count.
 - This yields 1–4 base tiles in most cases.
 - For `convert`, default range is `min_zoom..=min_zoom+3` unless overridden.
 - Longitudes of a source can be outside of ±180° (e.g. 0° to 360°). Its bounds are split at
@@ -34,7 +35,9 @@ CRS is read from `GeoKeyDirectoryTag`; when missing, `--src-crs` is required.
 - Most projected CRSs have the same coordinates for longitudes that differ by 360°, and the
   inverse projection returns longitudes within ±180°, which jump at the antimeridian. To get
   continuous bounds, the edge of the raster is followed in 64 steps per side, and each
-  longitude is moved by a multiple of 360° to be closest to the previous one. Tile bounds are
+  longitude is moved by a multiple of 360° to be closest to the previous one. The path is
+  slightly inside of the edge, because the longitude jumps by 180° at a pole on the edge.
+  Tile bounds are
   not moved back for these CRSs, and a source is used only once per tile.
 - A raster that contains a pole (e.g. EPSG:3031) has no such continuous range. Its bounds are
   the whole width of the world and reach to the pole. The same applies if the range is 360°

@@ -362,6 +362,14 @@ fn source_parts(sources: &[SourceSpec]) -> Result<Vec<SourcePart>, Box<dyn std::
     Ok(parts)
 }
 
+/// Zoom level at which one tile is large enough for the extent of the sources.
+///
+/// `y` can be far outside of the world near the poles, where there are no tiles.
+fn base_zoom(width: f64, min_y: f64, max_y: f64) -> u8 {
+    let clamp = |y: f64| y.clamp(-ORIGIN_SHIFT, ORIGIN_SHIFT);
+    zoom_for_tile_size(width.max(clamp(max_y) - clamp(min_y)))
+}
+
 pub fn convert(
     input: &[String],
     output: &std::path::Path,
@@ -453,7 +461,7 @@ pub fn convert(
         })
         .fold(EMPTY_BOUNDS, union_bounds);
 
-    let auto_min_zoom = zoom_for_tile_size((max_x_src - min_x_src).max(max_y_merc - min_y_merc));
+    let auto_min_zoom = base_zoom(max_x_src - min_x_src, min_y_merc, max_y_merc);
     let min_zoom = min_zoom_opt.unwrap_or(auto_min_zoom);
     if min_zoom > 31 {
         return Err(format!("min_zoom must be <= 31, got {min_zoom}").into());
@@ -789,6 +797,14 @@ mod tests {
     /// Bounds in Web Mercator between two longitudes.
     fn lon_bounds(west: f64, east: f64) -> (f64, f64, f64, f64) {
         (west * DEGREE, -1.0, east * DEGREE, 1.0)
+    }
+
+    #[test]
+    fn base_zoom_ignores_the_height_beyond_the_tiles() {
+        assert_eq!(base_zoom(20.0 * DEGREE, 0.0, 10.0 * DEGREE), 4);
+        assert_eq!(base_zoom(180.0 * DEGREE, 90.0 * DEGREE, 1e9), 1);
+        assert_eq!(base_zoom(90.0 * DEGREE, -1e9, -90.0 * DEGREE), 2);
+        assert_eq!(base_zoom(20.0 * DEGREE, -1e9, 1e9), 0);
     }
 
     /// Parts of a raster as `(offset, west, east)` in degrees.
