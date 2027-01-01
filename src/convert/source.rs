@@ -9,6 +9,7 @@ use tiff::tags::Tag;
 
 use super::cache::{ChunkData, ChunkKey};
 use super::samples::{SampleFormat, alpha_band, color};
+use crate::resample::NoDataSpec;
 
 pub(super) const TAG_YCBCR_COEFFICIENTS: Tag = Tag::Unknown(529);
 
@@ -78,6 +79,8 @@ pub(super) struct SourceFile {
     pub(super) decoder: Decoder<BufReader<File>>,
     pub(super) layout: ChunkLayout,
     pub(super) format: SampleFormat,
+    /// Value of transparent pixels.
+    pub(super) nodata: Option<NoDataSpec>,
 }
 
 /// Return an error if the image is YCbCr of a kind that [`ycbcr_to_rgb()`] can't convert.

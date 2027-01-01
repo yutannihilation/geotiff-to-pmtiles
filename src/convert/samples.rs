@@ -87,14 +87,6 @@ impl std::fmt::Display for ValueRange {
     }
 }
 
-/// How samples are converted. The same for all sources.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct SampleConversion {
-    pub(super) nodata: Option<NoDataSpec>,
-    /// Not used for 8-bit sources.
-    pub(super) range: ValueRange,
-}
-
 trait Sample: Copy + PartialEq {
     /// Value of an alpha band that means opaque. GDAL uses 255 for 32-bit and 64-bit types.
     /// For floats, 1 is common, too. Since larger values are clamped, both are opaque.
@@ -373,12 +365,14 @@ fn scale_samples<T: Sample>(
     scaled
 }
 
-/// Convert a chunk of `size` pixels from [`read_original_chunk()`].
+/// Convert a chunk of `size` pixels from [`read_original_chunk()`]. `range` is not used for 8-bit
+/// samples.
 pub(super) fn convert_chunk(
     chunk: DecodingResult,
     size: (usize, usize),
     format: SampleFormat,
-    conversion: &SampleConversion,
+    nodata: Option<NoDataSpec>,
+    range: ValueRange,
 ) -> ChunkData {
     let white_is_zero = format.photometric == PhotometricInterpretation::WhiteIsZero;
     let (stride, data, nodata_mask) = match chunk {
@@ -387,7 +381,7 @@ pub(super) fn convert_chunk(
                 ycbcr_to_rgb(&mut data);
             }
             let stride = stride(data.len(), size);
-            let nodata = nodata_for_samples(conversion.nodata, format.photometric);
+            let nodata = nodata_for_samples(nodata, format.photometric);
             let mask = nodata_mask(&data, stride, nodata);
             if white_is_zero {
                 invert(&mut data);
@@ -396,11 +390,11 @@ pub(super) fn convert_chunk(
         }
         chunk => with_samples!(chunk, samples => {
             let stride = stride(samples.len(), size);
-            let nodata = nodata_for_samples(conversion.nodata, format.photometric);
+            let nodata = nodata_for_samples(nodata, format.photometric);
             let range = if white_is_zero {
-                conversion.range.inverted()
+                range.inverted()
             } else {
-                conversion.range
+                range
             };
             (
                 stride,
@@ -438,10 +432,7 @@ fn value_range_of_samples<T: Sample>(
 }
 
 /// Find the range of the values in all `sources`. This decodes all of their chunks.
-fn scan_value_range(
-    sources: &[&SourceFile],
-    nodata: Option<NoDataSpec>,
-) -> Result<ValueRange, String> {
+fn scan_value_range(sources: &[&SourceFile]) -> Result<ValueRange, String> {
     sources
         .par_iter()
         .flat_map(|source| {
@@ -461,7 +452,7 @@ fn scan_value_range(
                     Ok(with_samples!(chunk, samples => value_range_of_samples(
                         &samples,
                         stride(samples.len(), size),
-                        nodata_for_samples(nodata, source.format.photometric),
+                        nodata_for_samples(source.nodata, source.format.photometric),
                         source.format.has_alpha,
                     )))
                 },
@@ -470,45 +461,46 @@ fn scan_value_range(
         .try_reduce(|| ValueRange::EMPTY, |a, b| Ok(a.union(b)))
 }
 
-/// Choose the nodata value: `cli_nodata` if provided, otherwise the one of the GDAL_NODATA tags
-/// (only when all sources agree on a single value).
+/// Choose the nodata value of each source: `cli_nodata` if provided, otherwise its GDAL_NODATA tag.
+/// `None` if the source can't have the value.
 ///
 /// `sources` are the tag and the sample type of each source.
 pub(super) fn resolve_nodata(
     cli_nodata: Option<NoDataSpec>,
     sources: &[(Option<&str>, DecodingSampleType)],
-) -> Result<Option<NoDataSpec>, Box<dyn std::error::Error>> {
+) -> Result<Vec<Option<NoDataSpec>>, Box<dyn std::error::Error>> {
     if let Some(nodata) = cli_nodata {
-        if !sources
+        let resolved: Vec<_> = sources
             .iter()
-            .any(|&(_, sample_type)| nodata_for_type(nodata, sample_type).is_some())
-        {
+            .map(|&(_, sample_type)| nodata_for_type(nodata, sample_type))
+            .collect();
+        if resolved.iter().all(Option::is_none) {
             return Err("--nodata does not fit the sample type of any input file".into());
         }
-        return Ok(Some(nodata));
+        return Ok(resolved);
     }
 
-    let mut resolved = None;
-    for &(tag, sample_type) in sources {
-        let value = tag.unwrap_or_default().trim();
-        let nodata = match parse_nodata(Some(value)) {
-            Ok(None) => continue,
-            Ok(Some(nodata)) => nodata_for_type(nodata, sample_type),
-            Err(_) => None,
-        };
-        let Some(nodata) = nodata else {
-            eprintln!("Warning: ignoring unsupported GDAL_NODATA value `{value}`");
-            continue;
-        };
-        if *resolved.get_or_insert(nodata) != nodata {
-            return Err(
-                "conflicting GDAL_NODATA values across input sources; please specify --nodata"
-                    .into(),
-            );
-        }
-    }
-    if resolved.is_some() {
-        println!("Using GDAL_NODATA value from source(s)");
+    let resolved: Vec<_> = sources
+        .iter()
+        .map(|&(tag, sample_type)| {
+            let value = tag.unwrap_or_default().trim();
+            let nodata = match parse_nodata(Some(value)) {
+                Ok(None) => return None,
+                Ok(Some(nodata)) => nodata_for_type(nodata, sample_type),
+                Err(_) => None,
+            };
+            if nodata.is_none() {
+                eprintln!("Warning: ignoring unsupported GDAL_NODATA value `{value}`");
+            }
+            nodata
+        })
+        .collect();
+    let count = resolved.iter().flatten().count();
+    if count > 0 {
+        println!(
+            "Using the GDAL_NODATA value of {count} of {} file(s)",
+            sources.len()
+        );
     }
     Ok(resolved)
 }
@@ -518,7 +510,6 @@ pub(super) fn resolve_nodata(
 pub(super) fn resolve_range(
     cli_range: Option<ValueRange>,
     sources: &[SourceFile],
-    nodata: Option<NoDataSpec>,
 ) -> Result<ValueRange, Box<dyn std::error::Error>> {
     let scaled: Vec<&SourceFile> = sources
         .iter()
@@ -538,7 +529,7 @@ pub(super) fn resolve_range(
         "Scanning {} file(s) for the range of values... (specify --range to skip this)",
         scaled.len()
     );
-    let range = scan_value_range(&scaled, nodata)?;
+    let range = scan_value_range(&scaled)?;
     if range == ValueRange::EMPTY {
         println!("No valid value found");
     } else {
@@ -559,14 +550,15 @@ mod tests {
         chunk: DecodingResult,
         size: (usize, usize),
         has_alpha: bool,
-        conversion: &SampleConversion,
+        nodata: Option<NoDataSpec>,
+        range: ValueRange,
     ) -> ChunkData {
         let format = SampleFormat {
             sample_type: DecodingSampleType::U8,
             photometric: PhotometricInterpretation::BlackIsZero,
             has_alpha,
         };
-        convert_chunk(chunk, size, format, conversion)
+        convert_chunk(chunk, size, format, nodata, range)
     }
 
     #[test]
@@ -634,56 +626,42 @@ mod tests {
     #[test]
     fn nodata_is_matched_before_scaling() {
         // 1000 and 1001 have the same 8-bit value.
-        let conversion = SampleConversion {
-            nodata: Some(NoDataSpec([1000.0; 3])),
-            range: range(0.0, 60000.0),
-        };
+        let nodata = Some(NoDataSpec([1000.0; 3]));
+        let range = range(0.0, 60000.0);
         let chunk = DecodingResult::U16(vec![1000, 1001, 4, 60000]);
-        let chunk = convert(chunk, (2, 2), false, &conversion);
+        let chunk = convert(chunk, (2, 2), false, nodata, range);
         assert_eq!(chunk.data, [4, 4, 0, 255]);
         assert_eq!(chunk.nodata_mask, [true, false, false, false]);
 
         // In RGB, all bands must match.
         let chunk = DecodingResult::U16(vec![1000, 1000, 1000, 1000, 1000, 0]);
-        let chunk = convert(chunk, (2, 1), false, &conversion);
+        let chunk = convert(chunk, (2, 1), false, nodata, range);
         assert_eq!(chunk.nodata_mask, [true, false]);
     }
 
     #[test]
     fn nan_is_nodata() {
-        let conversion = SampleConversion {
-            nodata: None,
-            range: range(0.0, 1.0),
-        };
         let chunk = DecodingResult::F32(vec![0.0, f32::NAN, 1.0]);
-        let chunk = convert(chunk, (3, 1), false, &conversion);
+        let chunk = convert(chunk, (3, 1), false, None, range(0.0, 1.0));
         assert_eq!(chunk.nodata_mask, [false, true, false]);
         assert_eq!((chunk.data[0], chunk.data[2]), (0, 255));
     }
 
     #[test]
     fn u8_is_not_scaled() {
-        let conversion = SampleConversion {
-            nodata: None,
-            range: range(0.0, 10.0),
-        };
         let data = vec![1, 2, 3, 4, 5, 6, 7, 8];
         let chunk = DecodingResult::U8(data.clone());
-        let chunk = convert(chunk, (2, 1), false, &conversion);
+        let chunk = convert(chunk, (2, 1), false, None, range(0.0, 10.0));
         assert_eq!((chunk.stride, chunk.data), (4, data));
         assert!(chunk.nodata_mask.is_empty());
     }
 
     #[test]
     fn alpha_is_scaled_separately() {
-        let conversion = SampleConversion {
-            nodata: None,
-            range: range(0.0, 1000.0),
-        };
         let data = vec![0, 500, 1000, 65535, 0, 0, 0, 32768];
         for (has_alpha, expected) in [(true, [255, 128]), (false, [255, 255])] {
             let chunk = DecodingResult::U16(data.clone());
-            let chunk = convert(chunk, (2, 1), has_alpha, &conversion);
+            let chunk = convert(chunk, (2, 1), has_alpha, None, range(0.0, 1000.0));
             assert_eq!(chunk.data[..3], [0, 128, 255]);
             assert_eq!([chunk.data[3], chunk.data[7]], expected);
         }
@@ -753,28 +731,36 @@ mod tests {
     }
 
     #[test]
-    fn nodata_tags_must_agree() {
-        use DecodingSampleType::{F32, F64, I16, U8};
-        let resolve = |tags: &[(&'static str, DecodingSampleType)]| {
-            let tags: Vec<_> = tags
-                .iter()
-                .map(|&(tag, sample_type)| (Some(tag), sample_type))
-                .collect();
-            resolve_nodata(None, &tags).map(|nodata| nodata.map(|nodata| nodata.0[0]))
-        };
-        assert_eq!(resolve(&[("", U8)]).unwrap(), None);
-        assert_eq!(resolve(&[("0", U8), ("0.0", F32)]).unwrap(), Some(0.0));
-        // Values that a file can't have are ignored.
-        assert_eq!(resolve(&[("-9999", U8), ("0", U8)]).unwrap(), Some(0.0));
-        // The same value with a different precision
-        let tags = [("-3.40282347e+38", F32), ("-3.4028234663852886e+38", F64)];
-        assert_eq!(resolve(&tags).unwrap(), Some(f64::from(f32::MIN)));
-        assert!(
-            resolve(&[("nan", F32), ("nan", F64)])
-                .unwrap()
-                .unwrap()
-                .is_nan()
-        );
-        assert!(resolve(&[("-9999", I16), ("-32768", I16)]).is_err());
+    fn each_file_has_its_own_nodata() {
+        use DecodingSampleType::{F32, I16, U8};
+        let spec = |v| Some(NoDataSpec([v; 3]));
+        let sources = [
+            (Some("255"), U8),
+            (Some("0"), U8),
+            (None, U8),
+            (Some(""), U8),
+            // Values that a file can't have are ignored.
+            (Some("-9999"), U8),
+            (Some("x"), U8),
+            (Some(" -9999 "), I16),
+            (Some("nan"), F32),
+        ];
+        let expected = [
+            spec(255.0),
+            spec(0.0),
+            None,
+            None,
+            None,
+            None,
+            spec(-9999.0),
+            spec(f64::NAN),
+        ];
+        assert_eq!(resolve_nodata(None, &sources).unwrap(), expected);
+
+        // --nodata replaces all tags, but a file can't have every value.
+        let sources = [(Some("0"), U8), (Some("0"), I16), (None, F32)];
+        let resolved = resolve_nodata(spec(-9999.0), &sources).unwrap();
+        assert_eq!(resolved, [None, spec(-9999.0), spec(-9999.0)]);
+        assert!(resolve_nodata(spec(-9999.0), &sources[..1]).is_err());
     }
 }

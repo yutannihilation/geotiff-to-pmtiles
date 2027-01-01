@@ -25,8 +25,7 @@ use self::cache::{ChunkData, ChunkKey};
 use self::render::{render_tile_chunked, source_margin};
 pub use self::samples::ValueRange;
 use self::samples::{
-    SampleConversion, SampleFormat, convert_chunk, read_original_chunk, resolve_nodata,
-    resolve_range,
+    SampleFormat, convert_chunk, read_original_chunk, resolve_nodata, resolve_range,
 };
 use self::source::{ChunkLayout, ChunkedTiffSampler, SourceFile, SourceSampler};
 
@@ -233,7 +232,7 @@ fn compute_chunk_requirements(
 fn read_chunks(
     needed_chunks: &HashSet<ChunkKey>,
     sources: &mut [SourceFile],
-    conversion: &SampleConversion,
+    range: ValueRange,
 ) -> Result<HashMap<ChunkKey, ChunkData>, Box<dyn std::error::Error>> {
     if needed_chunks.is_empty() {
         return Ok(HashMap::new());
@@ -261,7 +260,7 @@ fn read_chunks(
                     source_idx: *source_idx,
                     chunk_idx,
                 },
-                convert_chunk(chunk, size, source.format, conversion),
+                convert_chunk(chunk, size, source.format, source.nodata, range),
             );
         }
     }
@@ -338,6 +337,9 @@ pub fn convert(
         .map(|(meta, source)| (meta.gdal_nodata.as_deref(), source.format.sample_type))
         .collect();
     let nodata = resolve_nodata(cli_nodata, &nodata_tags)?;
+    for (source, nodata) in sources.iter_mut().zip(nodata) {
+        source.nodata = nodata;
+    }
 
     let source_specs: Vec<SourceSpec> = sources_meta
         .into_iter()
@@ -375,10 +377,7 @@ pub fn convert(
     let (center_lon, _) = web_mercator_to_lonlat(nearest_x(center_x, 0.0), 0.0);
     let center_lat = (min_lat + max_lat) / 2.0;
 
-    let conversion = SampleConversion {
-        nodata,
-        range: resolve_range(range, &sources, nodata)?,
-    };
+    let range = resolve_range(range, &sources)?;
 
     let pmtiles_tile_type = match tile_format {
         TileFormat::Avif => TileType::Avif,
@@ -512,7 +511,7 @@ pub fn convert(
             .collect();
 
         // Phase 2: Read all needed chunks synchronously
-        let chunk_map = read_chunks(&batch_chunks, &mut sources, &conversion)?;
+        let chunk_map = read_chunks(&batch_chunks, &mut sources, range)?;
 
         // Phase 3: Render tiles in parallel with rayon
         let tx = encoded_tx.clone();
@@ -630,7 +629,7 @@ pub fn convert(
     Ok(())
 }
 
-/// Open all source TIFFs and check that `read_chunks()` can read them.
+/// Open all source TIFFs, without nodata, and check that `read_chunks()` can read them.
 fn open_sources(paths: &[PathBuf]) -> Result<Vec<SourceFile>, Box<dyn std::error::Error>> {
     let mut sources = Vec::with_capacity(paths.len());
 
@@ -672,6 +671,7 @@ fn open_sources(paths: &[PathBuf]) -> Result<Vec<SourceFile>, Box<dyn std::error
             decoder,
             layout,
             format,
+            nodata: None,
         });
     }
 
@@ -822,12 +822,6 @@ mod tests {
         assert_eq!(part_count(150.0, 10, 315), 2);
     }
 
-    /// 8-bit samples are used as they are.
-    const U8_CONVERSION: SampleConversion = SampleConversion {
-        nodata: None,
-        range: ValueRange::EMPTY,
-    };
-
     /// Path of a temporary file. `name` must be unique among the tests.
     fn temp_tiff_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -870,7 +864,7 @@ mod tests {
         let parts = source_parts(std::slice::from_ref(&spec)).unwrap();
         let (chunks, selected) =
             compute_chunk_requirements(tile, std::slice::from_ref(&spec), &parts, resampling);
-        let chunk_map = read_chunks(&chunks, &mut sources, &U8_CONVERSION).unwrap();
+        let chunk_map = read_chunks(&chunks, &mut sources, ValueRange::EMPTY).unwrap();
         let mut out = Vec::new();
         render_tile_chunked(
             &make_samplers(&[spec]),
@@ -1109,7 +1103,7 @@ mod tests {
         let mut sources = open_sources(&[path]).unwrap();
         let keys: Vec<_> = all_chunk_keys(&sources[0].layout).collect();
         let needed = keys.iter().copied().collect();
-        let mut chunks = read_chunks(&needed, &mut sources, &U8_CONVERSION).unwrap();
+        let mut chunks = read_chunks(&needed, &mut sources, ValueRange::EMPTY).unwrap();
         keys.iter().map(|k| chunks.remove(k).unwrap()).collect()
     }
 
@@ -1225,7 +1219,7 @@ mod tests {
             if all_chunks {
                 chunks = all_chunk_keys(&sources[0].layout).collect();
             }
-            let chunk_map = read_chunks(&chunks, &mut sources, &U8_CONVERSION).unwrap();
+            let chunk_map = read_chunks(&chunks, &mut sources, ValueRange::EMPTY).unwrap();
             let samplers = make_samplers(&specs);
             let mut out = Vec::new();
             render_tile_chunked(&samplers, &selected, resampling, &chunk_map, &mut out);
@@ -1547,6 +1541,59 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[test]
+    fn each_file_is_compared_with_its_own_nodata() {
+        // Both files have a black border, which is nodata, and white next to it. As MinIsWhite, black
+        // is 255 and white is 0.
+        let black_is_255 = |x: u32| if x < 10 { 255 } else { x as u8 - 10 };
+        let size = (40, 20);
+        let rasters = [
+            DegreeRaster::new::<MinIsWhite<colortype::Gray8>, _>(
+                "border_255",
+                false,
+                (10.0, 50.0),
+                size,
+                Some("255"),
+                |x, _| [black_is_255(x)],
+            ),
+            DegreeRaster::new::<colortype::Gray8, _>(
+                "border_0",
+                false,
+                (10.0, 30.0),
+                size,
+                Some("0"),
+                |x, _| [255 - black_is_255(x)],
+            ),
+        ];
+        check_converted_tile(&rasters, None, None, |x, _| {
+            (x >= 10).then_some(255 - black_is_255(x))
+        })
+        .unwrap();
+
+        // 100 to 390, and nodata in the west. Without the tag, it is a value like any other, and the
+        // minimum of the range.
+        let rasters = [
+            ("own_nodata_1", 0, 10, -32768, Some("-32768")),
+            ("own_nodata_2", 10, 10, -9999, Some("-9999")),
+            ("own_nodata_none", 20, 20, -9999, None),
+        ]
+        .map(|(name, first_row, height, nodata, tag)| {
+            DegreeRaster::new::<colortype::GrayI16, _>(
+                name,
+                false,
+                (10.0, 50.0 - f64::from(first_row)),
+                (40, height),
+                tag,
+                |x, _| [if x < 10 { nodata } else { x as i16 * 10 }],
+            )
+        });
+        check_converted_tile(&rasters, None, None, |x, y| {
+            let v = if x < 10 { -9999 } else { x as i32 * 10 };
+            (x >= 10 || y >= 20).then_some(gray(f64::from(v + 9999), 390.0 + 9999.0))
+        })
+        .unwrap();
     }
 
     #[test]

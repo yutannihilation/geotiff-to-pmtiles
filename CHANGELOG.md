@@ -15,7 +15,8 @@
   - Miller Cylindrical on an ellipsoid (`+proj=mill` in a PROJ string) is an error for the same reason. Use `+proj=mill +R_A +datum=WGS84` for ESRI:54003.
 - `--src-crs` now overrides the CRS of the input files. Previously, it was ignored if a file had one.
 - Inputs that are not 8-bit (e.g. 16-bit integers or floats) are now scaled to 8 bits by the minimum and maximum of all input files instead of those of each TIFF tile or strip, which changes their colors. Unsigned 8-bit inputs are not affected.
-- `--nodata` and the `GDAL_NODATA` tag are now compared with the original values in the input files instead of the ones scaled to 8 bits. Files that are not 8-bit and have different `GDAL_NODATA` values (e.g. `-9999` and `-32768`), which were ignored, are now an error as for 8-bit files.
+- `--nodata` and the `GDAL_NODATA` tag are now compared with the original values in the input files instead of the ones scaled to 8 bits.
+- Without `--nodata`, each input file is now compared with its own `GDAL_NODATA` tag. Files with different values are no longer an error. Files without the tag no longer use the value of the other files; pass `--nodata` to use one value for all files.
 
 ### New features
 
