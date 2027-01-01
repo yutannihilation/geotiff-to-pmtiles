@@ -140,7 +140,12 @@ jobs:
         run: |
           ${{ matrix.packages_install }}
       - name: Build artifacts
+        shell: bash
         run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            export PATH="/c/Program Files/NASM:/c/ProgramData/chocolatey/bin:/c/ProgramData/chocolatey/lib/nasm/tools:/c/ProgramData/chocolatey/lib/nasm/tools/bin:$PATH"
+            echo "nasm: $(command -v nasm || echo not found)"
+          fi
           # Actually do builds and make zips and whatnot
           dist build ${{ needs.plan.outputs.tag-flag }} --print=linkage --output-format=json ${{ matrix.dist_args }} > dist-manifest.json
           echo "dist ran successfully"
