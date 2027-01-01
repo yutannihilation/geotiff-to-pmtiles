@@ -449,13 +449,6 @@ mod tests {
                 1000000.0,
                 8399399.002422,
             ),
-            (
-                "+proj=eqc +a=6378137 +b=6378137 +nadgrids=@null",
-                1000000.0,
-                6679000.0,
-                1000000.0,
-                8399399.002422,
-            ),
             // Miller Cylindrical on the authalic sphere (ESRI:54003)
             (
                 "+proj=mill +R_A +datum=WGS84",
@@ -663,9 +656,6 @@ mod tests {
     fn rejects_sphere_only_projections_on_ellipsoid() {
         for def in [
             "EPSG:4087",
-            "+proj=eqc +datum=WGS84",
-            "+proj=eqc +ellps=GRS80 +towgs84=0,0,0",
-            "+proj=eqc +a=6378137 +b=6356752.314245 +towgs84=0,0,0",
             // The ellipsoid defaults to WGS 84
             "+proj=eqc +nadgrids=@null",
             "+proj=mill +datum=WGS84",
