@@ -924,18 +924,20 @@ mod tests {
     }
 
     #[test]
-    fn world_raster_has_no_gap_at_the_antimeridian() {
-        // The first column of output pixels is exactly on the edge of the raster. Only nearest
-        // can miss it, because the other methods read the pixels on both sides.
+    fn nearest_has_no_gap_on_the_edges_of_a_raster() {
+        // The outermost output pixels are exactly on the edges of the raster, except for the
+        // ones at 85N and 85S. Only nearest can miss them, because the other methods read the
+        // pixels on both sides.
         for is_point in [false, true] {
-            let raster =
-                DegreeRaster::new("world", is_point, (-180.0, 90.0), (360, 180), |_, _| {
-                    [255; 3]
-                });
-            for tile in [(0, 0, 0), (3, 0, 2)] {
+            for (origin, tile) in [((-180.0, 90.0), (1, 0, 0)), ((0.0, 0.0), (1, 1, 1))] {
+                let raster =
+                    DegreeRaster::new("quadrant", is_point, origin, (180, 90), |_, _| [255; 3]);
                 let out = raster.render(tile, Resampling::Nearest, false);
-                let gaps = (0..TILE_SIZE)
-                    .filter(|j| out[j * TILE_SIZE * 4 + 3] == 0)
+                let gaps = out
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|px| px[3] == 0)
                     .count();
                 assert_eq!(gaps, 0, "is_point={is_point} {tile:?}");
             }
