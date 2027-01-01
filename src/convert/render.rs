@@ -1,11 +1,9 @@
-use std::collections::HashMap;
-
 use crate::cli::Resampling;
 use crate::resample::{NoDataSpec, TileMapping};
 
 use super::TILE_SIZE;
-use super::cache::{ChunkData, ChunkKey};
-use super::source::SourceSampler;
+use super::cache::ChunkMap;
+use super::source::{RowSegment, SourceSampler, to_rgba};
 
 /// Per-source sampling position for the current output row, advanced by one
 /// output pixel at a time. The mapping is piecewise bilinear, so the steps are
@@ -31,13 +29,13 @@ struct RowSampleCursor {
 }
 
 pub(super) fn render_tile_chunked(
-    sources: &mut [SourceSampler],
+    sources: &[SourceSampler],
     selected: &[(usize, TileMapping)],
     resampling: Resampling,
     nodata: Option<NoDataSpec>,
-    chunk_map: &HashMap<ChunkKey, ChunkData>,
+    chunk_map: &ChunkMap,
     out: &mut Vec<u8>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) {
     out.clear();
     out.resize(TILE_SIZE * TILE_SIZE * 4, 0);
     // Match once per tile so each method gets its own monomorphized pixel loop.
@@ -53,7 +51,7 @@ pub(super) fn render_tile_chunked(
             })
         }),
         Resampling::Average => fill_tile(out, selected, |cursors| {
-            Ok(sample_average_multi(sources, cursors, nodata, chunk_map))
+            sample_average_multi(sources, cursors, nodata, chunk_map)
         }),
     }
 }
@@ -62,14 +60,9 @@ pub(super) fn render_tile_chunked(
 /// valid sample wins; transparent if none does.
 fn first_valid(
     cursors: &[RowSampleCursor],
-    mut sample: impl FnMut(&RowSampleCursor) -> Result<Option<[u8; 4]>, Box<dyn std::error::Error>>,
-) -> Result<[u8; 4], Box<dyn std::error::Error>> {
-    for c in cursors {
-        if let Some(px) = sample(c)? {
-            return Ok(px);
-        }
-    }
-    Ok([0, 0, 0, 0])
+    sample: impl FnMut(&RowSampleCursor) -> Option<[u8; 4]>,
+) -> [u8; 4] {
+    cursors.iter().find_map(sample).unwrap_or_default()
 }
 
 /// Position of the center of output pixel `i` along an axis of the tile, where 0 and 1 are the
@@ -114,8 +107,8 @@ pub(super) fn source_margin(resampling: Resampling, mapping: &TileMapping) -> (f
 fn fill_tile(
     out: &mut [u8],
     selected: &[(usize, TileMapping)],
-    mut sample: impl FnMut(&[RowSampleCursor]) -> Result<[u8; 4], Box<dyn std::error::Error>>,
-) -> Result<(), Box<dyn std::error::Error>> {
+    mut sample: impl FnMut(&[RowSampleCursor]) -> [u8; 4],
+) {
     // Render one TILE_SIZE x TILE_SIZE output tile in scanline order.
     let mut cursors = Vec::with_capacity(selected.len());
     for (j, row) in out
@@ -126,9 +119,8 @@ fn fill_tile(
     {
         let v = pixel_center(j);
         refill_row_cursors(&mut cursors, selected, v);
-        render_row(&mut cursors, selected, v, row, &mut sample)?;
+        render_row(&mut cursors, selected, v, row, &mut sample);
     }
-    Ok(())
 }
 
 /// Render one output row. The row is processed in segments between cell
@@ -139,9 +131,8 @@ fn render_row<F>(
     v: f64,
     row: &mut [u8],
     mut sample: F,
-) -> Result<(), Box<dyn std::error::Error>>
-where
-    F: FnMut(&[RowSampleCursor]) -> Result<[u8; 4], Box<dyn std::error::Error>>,
+) where
+    F: FnMut(&[RowSampleCursor]) -> [u8; 4],
 {
     let mut i = 0;
     while i < TILE_SIZE {
@@ -152,7 +143,7 @@ where
             .unwrap_or(TILE_SIZE)
             .min(TILE_SIZE);
         for i in i..seg_end {
-            let px = sample(cursors)?;
+            let px = sample(cursors);
             row[i * 4..i * 4 + 4].copy_from_slice(&px);
             advance_cursors(cursors);
         }
@@ -165,7 +156,6 @@ where
             }
         }
     }
-    Ok(())
 }
 
 fn refill_row_cursors(
@@ -240,6 +230,27 @@ fn advance_cursors(cursors: &mut [RowSampleCursor]) {
     }
 }
 
+/// `x.floor()`. The functions of `f64` are slow on x86-64, because rounding instructions are not
+/// available on all CPUs.
+#[inline(always)]
+fn floor(x: f64) -> isize {
+    let truncated = x as isize;
+    truncated.saturating_sub(isize::from(truncated as f64 > x))
+}
+
+/// `x.ceil()`, see [`floor`].
+#[inline(always)]
+fn ceil(x: f64) -> isize {
+    let truncated = x as isize;
+    truncated.saturating_add(isize::from((truncated as f64) < x))
+}
+
+/// Round a color, which can't be negative.
+#[inline(always)]
+fn round_to_u8(x: f64) -> u8 {
+    (x + 0.5) as u8
+}
+
 /// Smallest footprint half-extent, in source pixels. A box one source pixel wide centered on
 /// the sample point overlaps its two neighbors by exactly the bilinear weights, so `Average`
 /// equals bilinear interpolation when upsampling instead of degenerating to nearest.
@@ -264,11 +275,75 @@ struct AverageAccum {
     w: f64,
 }
 
+impl AverageAccum {
+    /// Add a pixel with the weight `w`. Nothing is added if `px` is empty.
+    #[inline(always)]
+    fn add_pixel(&mut self, px: &[u8], w: f64, nodata: Option<NoDataSpec>) {
+        let rgba = to_rgba(px);
+        if px.is_empty() || nodata.is_some_and(|nd| nd.is_nodata(rgba)) {
+            return;
+        }
+        let alpha = f64::from(rgba[3]) * w;
+        for ch in 0..3 {
+            self.rgb[ch] += f64::from(rgba[ch]) * alpha;
+        }
+        self.a += alpha;
+        self.w += w;
+    }
+
+    /// Add pixels that all have the weight `w`.
+    #[inline(always)]
+    fn add(&mut self, data: &[u8], stride: usize, w: f64, nodata: Option<NoDataSpec>) {
+        // A constant stride makes the loop much faster.
+        match stride {
+            1 => self.add_pixels(data.as_chunks::<1>().0, w, nodata),
+            2 => self.add_pixels(data.as_chunks::<2>().0, w, nodata),
+            3 => self.add_pixels(data.as_chunks::<3>().0, w, nodata),
+            4 => self.add_pixels(data.as_chunks::<4>().0, w, nodata),
+            _ => {
+                for px in data.chunks_exact(stride) {
+                    self.add_pixel(px, w, nodata);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn add_pixels<const N: usize>(
+        &mut self,
+        pixels: &[[u8; N]],
+        w: f64,
+        nodata: Option<NoDataSpec>,
+    ) {
+        // The sums of so many pixels fit in u32: 255 * 255 * 2^16 < 2^32.
+        for pixels in pixels.chunks(1 << 16) {
+            let (mut rgb, mut a, mut count) = ([0_u32; 3], 0_u32, 0_u32);
+            for px in pixels {
+                let px = to_rgba(px);
+                if nodata.is_some_and(|nd| nd.is_nodata(px)) {
+                    continue;
+                }
+                let alpha = u32::from(px[3]);
+                for ch in 0..3 {
+                    rgb[ch] += u32::from(px[ch]) * alpha;
+                }
+                a += alpha;
+                count += 1;
+            }
+            for ch in 0..3 {
+                self.rgb[ch] += f64::from(rgb[ch]) * w;
+            }
+            self.a += f64::from(a) * w;
+            self.w += f64::from(count) * w;
+        }
+    }
+}
+
 fn sample_average_multi(
     samplers: &[SourceSampler],
     cursors: &[RowSampleCursor],
     nodata: Option<NoDataSpec>,
-    chunk_map: &HashMap<ChunkKey, ChunkData>,
+    chunk_map: &ChunkMap,
 ) -> [u8; 4] {
     // Fill the footprint from the sources in input order. Each source contributes the
     // fraction of the footprint it covers, limited to what earlier sources left uncovered:
@@ -306,9 +381,9 @@ fn sample_average_multi(
     }
     let mut out = [0_u8; 4];
     for ch in 0..3 {
-        out[ch] = (total.rgb[ch] / total.a).round().clamp(0.0, 255.0) as u8;
+        out[ch] = round_to_u8(total.rgb[ch] / total.a);
     }
-    out[3] = (total.a / total.w).round().clamp(0.0, 255.0) as u8;
+    out[3] = round_to_u8(total.a / total.w);
     out
 }
 
@@ -318,7 +393,7 @@ fn accumulate_average(
     sampler: &SourceSampler,
     c: &RowSampleCursor,
     nodata: Option<NoDataSpec>,
-    chunk_map: &HashMap<ChunkKey, ChunkData>,
+    chunk_map: &ChunkMap,
 ) -> (AverageAccum, f64) {
     // The output pixel's footprint in source space is the parallelogram spanned by the
     // column step (dx, dy) and the row step (row_dx, row_dy). Approximate it by its
@@ -329,49 +404,33 @@ fn accumulate_average(
     let area = 4.0 * hx * hy;
     let (x_lo, x_hi) = (c.x - hx, c.x + hx);
     let (y_lo, y_hi) = (c.y - hy, c.y + hy);
-    let kx_min = (x_lo + 0.5).floor() as isize;
-    let kx_max = (x_hi + 0.5).ceil() as isize - 1;
-    let ky_min = (y_lo + 0.5).floor() as isize;
-    let ky_max = (y_hi + 0.5).ceil() as isize - 1;
-    // Visit only the part inside the image, so footprints far larger than the raster
-    // (very low zooms) or beside it cost no more than the pixels actually read.
-    // Weights still use the unclamped box.
-    let width = sampler.reader.width as isize;
-    let height = sampler.reader.height as isize;
-    let (vx_min, vx_max) = (kx_min.max(0), kx_max.min(width - 1));
-    let (vy_min, vy_max) = (ky_min.max(0), ky_max.min(height - 1));
-    let mut acc = AverageAccum::default();
-    if vx_min > vx_max || vy_min > vy_max {
-        return (acc, area);
-    }
+    let (kx_min, kx_max) = (floor(x_lo + 0.5), ceil(x_hi + 0.5) - 1);
+    let (ky_min, ky_max) = (floor(y_lo + 0.5), ceil(y_hi + 0.5) - 1);
     // Interior columns are fully covered (weight exactly 1); only the edge columns are partial.
     let wx_first = pixel_overlap(x_lo, x_hi, kx_min);
     let wx_last = pixel_overlap(x_lo, x_hi, kx_max);
 
-    for ky in vy_min..=vy_max {
-        let wy = pixel_overlap(y_lo, y_hi, ky);
-        sampler.for_each_pixel_in_row(c.source_idx, ky, vx_min, vx_max, chunk_map, |kx, px| {
-            if let Some(nd) = nodata
-                && nd.is_nodata(px)
-            {
-                return;
-            }
-            let wx = if kx == kx_min {
-                wx_first
-            } else if kx == kx_max {
-                wx_last
-            } else {
-                1.0
-            };
-            let w = wx * wy;
-            let wa = w * px[3] as f64;
-            acc.w += w;
-            acc.a += wa;
-            for ch in 0..3 {
-                acc.rgb[ch] += px[ch] as f64 * wa;
-            }
-        });
-    }
+    // Only the part inside the image is visited, so footprints far larger than the raster
+    // (very low zooms) or beside it cost no more than the pixels actually read.
+    // Weights still use the whole box.
+    let mut acc = AverageAccum::default();
+    sampler.for_each_row_segment(
+        c.source_idx,
+        (kx_min, kx_max),
+        (ky_min, ky_max),
+        chunk_map,
+        |RowSegment { x, y, stride, data }| {
+            let wy = pixel_overlap(y_lo, y_hi, y);
+            // Split off the edge columns if they are in this segment.
+            let last = ((kx_max - x) as usize).saturating_mul(stride);
+            let (data, last) = data.split_at(last.min(data.len()));
+            let first = if x == kx_min { stride } else { 0 };
+            let (first, interior) = data.split_at(first.min(data.len()));
+            acc.add_pixel(first, wx_first * wy, nodata);
+            acc.add(interior, stride, wy, nodata);
+            acc.add_pixel(last, wx_last * wy, nodata);
+        },
+    );
     (acc, area)
 }
 
@@ -384,117 +443,81 @@ fn nearest_pixel(t: f64, len: usize) -> isize {
     if (t - end).abs() <= TOLERANCE {
         return len as isize - 1;
     }
-    (t + 0.5 + TOLERANCE).floor() as isize
+    floor(t + 0.5 + TOLERANCE)
 }
 
 fn sample_nearest_opt(
-    samplers: &mut [SourceSampler],
+    samplers: &[SourceSampler],
     source_idx: usize,
     x: f64,
     y: f64,
     nodata: Option<NoDataSpec>,
-    chunk_map: &HashMap<ChunkKey, ChunkData>,
-) -> Result<Option<[u8; 4]>, Box<dyn std::error::Error>> {
+    chunk_map: &ChunkMap,
+) -> Option<[u8; 4]> {
     let reader = &samplers[source_idx].reader;
     let xi = nearest_pixel(x, reader.width);
     let yi = nearest_pixel(y, reader.height);
-    let Some(px) = samplers[source_idx].sample_pixel_opt(source_idx, xi, yi, chunk_map)? else {
-        return Ok(None);
-    };
-    if let Some(nd) = nodata
-        && nd.is_nodata(px)
-    {
-        return Ok(None);
-    }
-    Ok(Some(px))
+    samplers[source_idx]
+        .sample_pixel_opt(source_idx, xi, yi, chunk_map)
+        .filter(|&px| !nodata.is_some_and(|nd| nd.is_nodata(px)))
 }
 
 fn sample_bilinear_opt(
-    samplers: &mut [SourceSampler],
+    samplers: &[SourceSampler],
     source_idx: usize,
     x: f64,
     y: f64,
     nodata: Option<NoDataSpec>,
-    chunk_map: &HashMap<ChunkKey, ChunkData>,
-) -> Result<Option<[u8; 4]>, Box<dyn std::error::Error>> {
-    let x0 = x.floor();
-    let y0 = y.floor();
-    let x1 = x0 + 1.0;
-    let y1 = y0 + 1.0;
-    let tx = x - x0;
-    let ty = y - y0;
+    chunk_map: &ChunkMap,
+) -> Option<[u8; 4]> {
+    let (x0, y0) = (floor(x), floor(y));
+    let (tx, ty) = (x - x0 as f64, y - y0 as f64);
 
     // Weighted 2x2 neighborhood around (x, y); invalid/nodata neighbors are skipped.
-    let samples = [
-        (
-            samplers[source_idx].sample_pixel_opt(
-                source_idx,
-                x0 as isize,
-                y0 as isize,
-                chunk_map,
-            )?,
-            (1.0 - tx) * (1.0 - ty),
-        ),
-        (
-            samplers[source_idx].sample_pixel_opt(
-                source_idx,
-                x1 as isize,
-                y0 as isize,
-                chunk_map,
-            )?,
-            tx * (1.0 - ty),
-        ),
-        (
-            samplers[source_idx].sample_pixel_opt(
-                source_idx,
-                x0 as isize,
-                y1 as isize,
-                chunk_map,
-            )?,
-            (1.0 - tx) * ty,
-        ),
-        (
-            samplers[source_idx].sample_pixel_opt(
-                source_idx,
-                x1 as isize,
-                y1 as isize,
-                chunk_map,
-            )?,
-            tx * ty,
-        ),
-    ];
-
     let mut acc = [0.0_f64; 4];
     let mut wsum = 0.0_f64;
-    for (px, w) in samples {
-        let Some(px) = px else {
-            continue;
-        };
-        if let Some(nd) = nodata
-            && nd.is_nodata(px)
-        {
-            continue;
-        }
-        wsum += w;
-        for c in 0..4 {
-            acc[c] += px[c] as f64 * w;
-        }
-    }
+    samplers[source_idx].for_each_row_segment(
+        source_idx,
+        (x0, x0.saturating_add(1)),
+        (y0, y0.saturating_add(1)),
+        chunk_map,
+        |segment| {
+            let wy = if segment.y == y0 { 1.0 - ty } else { ty };
+            // Not `chunks_exact()`, whose division is slow compared to visiting 1 or 2 pixels.
+            let mut data = segment.data;
+            for x in segment.x.. {
+                let Some((px, rest)) = data.split_at_checked(segment.stride) else {
+                    break;
+                };
+                data = rest;
+                let px = to_rgba(px);
+                if nodata.is_some_and(|nd| nd.is_nodata(px)) {
+                    continue;
+                }
+                let w = if x == x0 { 1.0 - tx } else { tx } * wy;
+                wsum += w;
+                for c in 0..4 {
+                    acc[c] += f64::from(px[c]) * w;
+                }
+            }
+        },
+    );
 
     if wsum <= f64::EPSILON {
-        return Ok(None);
+        return None;
     }
 
     let mut out = [0_u8; 4];
     for c in 0..4 {
-        out[c] = (acc[c] / wsum).round().clamp(0.0, 255.0) as u8;
+        out[c] = round_to_u8(acc[c] / wsum);
     }
-    Ok(Some(out))
+    Some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::convert::source::tests::source_from_pixels;
     use crate::resample::Pt;
 
     #[test]
@@ -529,9 +552,8 @@ mod tests {
             let mut seen = Vec::new();
             render_row(&mut cursors, &selected, v, &mut row, |cursors| {
                 seen.push(cursors.to_vec());
-                Ok([1, 2, 3, 4])
-            })
-            .unwrap();
+                [1, 2, 3, 4]
+            });
 
             assert_eq!(seen.len(), TILE_SIZE);
             assert_eq!(row, [1u8, 2, 3, 4].repeat(TILE_SIZE));
@@ -587,17 +609,9 @@ mod tests {
             Resampling::Bilinear,
             Resampling::Average,
         ] {
-            let (mut samplers, chunk_map) = test_source();
+            let (samplers, chunk_map) = test_source();
             let mut out = Vec::new();
-            render_tile_chunked(
-                &mut samplers,
-                &selected,
-                resampling,
-                None,
-                &chunk_map,
-                &mut out,
-            )
-            .unwrap();
+            render_tile_chunked(&samplers, &selected, resampling, None, &chunk_map, &mut out);
             for (idx, px) in out.as_chunks::<4>().0.iter().enumerate() {
                 let (i, j) = (idx % TILE_SIZE, idx / TILE_SIZE);
                 // Without the unusable quarter, which ends at 255, the 5x4 px raster would
@@ -630,17 +644,9 @@ mod tests {
                 Resampling::Bilinear,
                 Resampling::Average,
             ] {
-                let (mut samplers, chunk_map) = test_source();
+                let (samplers, chunk_map) = test_source();
                 let mut out = Vec::new();
-                render_tile_chunked(
-                    &mut samplers,
-                    &selected,
-                    resampling,
-                    None,
-                    &chunk_map,
-                    &mut out,
-                )
-                .unwrap();
+                render_tile_chunked(&samplers, &selected, resampling, None, &chunk_map, &mut out);
                 for (idx, px) in out.as_chunks::<4>().0.iter().enumerate() {
                     let (i, j) = (idx % TILE_SIZE, idx / TILE_SIZE);
                     let expected = if (left..left + 5).contains(&i) && (top..top + 4).contains(&j) {
@@ -687,9 +693,8 @@ mod tests {
                 // Footprint plus the half pixel its edge pixels extend beyond it.
                 assert!(c.x - hx - 0.5 >= min_x - margin_x && c.x + hx + 0.5 <= max_x + margin_x);
                 assert!(c.y - hy - 0.5 >= min_y - margin_y && c.y + hy + 0.5 <= max_y + margin_y);
-                Ok([0, 0, 0, 0])
-            })
-            .unwrap();
+                [0, 0, 0, 0]
+            });
         }
         // The mean-step bound (bbox / TILE_SIZE) is too small for this mapping.
         assert!(worst_y > (max_y - min_y) / TILE_SIZE as f64);
@@ -701,45 +706,71 @@ mod tests {
     }
 
     /// One 5x4 RGBA source split into 2x2 chunks, with a distinct value per pixel and channel.
-    fn test_source() -> (Vec<SourceSampler>, HashMap<ChunkKey, ChunkData>) {
-        let (width, height, chunk) = (5usize, 4usize, 2usize);
-        let chunks_across = width.div_ceil(chunk);
-        let chunks_down = height.div_ceil(chunk);
-        let mut chunk_map = HashMap::new();
-        for cy in 0..chunks_down {
-            for cx in 0..chunks_across {
-                let cw = chunk.min(width - cx * chunk);
-                let ch = chunk.min(height - cy * chunk);
-                let mut data = Vec::new();
-                for ly in 0..ch {
-                    for lx in 0..cw {
-                        let (x, y) = (cx * chunk + lx, cy * chunk + ly);
-                        data.extend(test_pixel(x, y));
-                    }
-                }
-                chunk_map.insert(
-                    ChunkKey {
-                        source_idx: 0,
-                        chunk_idx: (cy * chunks_across + cx) as u32,
-                    },
-                    ChunkData {
-                        width: cw,
-                        height: ch,
-                        stride: 4,
-                        data,
-                    },
-                );
+    fn test_source() -> (Vec<SourceSampler>, ChunkMap) {
+        source_from_pixels(4, test_pixel)
+    }
+
+    #[test]
+    fn floor_ceil_and_round_match_std() {
+        for i in -40..=40 {
+            for eps in [-1e-12, 0.0, 1e-12] {
+                let x = f64::from(i) / 8.0 + eps;
+                assert_eq!(floor(x), x.floor() as isize, "{x}");
+                assert_eq!(ceil(x), x.ceil() as isize, "{x}");
+                let color = x.abs() * 60.0;
+                let expected = color.round().clamp(0.0, 255.0) as u8;
+                assert_eq!(round_to_u8(color), expected, "{color}");
             }
         }
-        let reader = crate::convert::source::ChunkedTiffSampler {
-            width,
-            height,
-            chunk_w: chunk,
-            chunk_h: chunk,
-            chunks_across,
-            chunk_count: chunks_across * chunks_down,
-        };
-        (vec![SourceSampler { reader }], chunk_map)
+        assert_eq!(floor(OUTSIDE_RASTER), OUTSIDE_RASTER as isize);
+    }
+
+    #[test]
+    fn average_matches_a_sum_over_single_pixels() {
+        // Any number of samples per pixel, including alpha and ignored ones
+        for stride in 1..=5 {
+            let (samplers, chunk_map) = source_from_pixels(stride, |x, y| {
+                [x * 50, y * 80, (x * 37 + y * 91) % 256, x * 30 + y * 40, 99].map(|v| v as u8)
+            });
+            let pixel = |x, y| samplers[0].sample_pixel_opt(0, x, y, &chunk_map);
+            let nodata = pixel(2, 1).map(|px| NoDataSpec::Rgb(px[0], px[1], px[2]));
+            for (nodata, step) in [None, nodata]
+                .into_iter()
+                .flat_map(|nodata| [0.4, 1.0, 1.7, 3.2, 20.0].map(|step| (nodata, step)))
+            {
+                for (x, y) in [(0.0, 0.0), (1.5, 1.5), (2.2, 1.9), (-0.4, 3.3), (4.6, 0.7)] {
+                    let half = f64::max(0.5 * step, 0.5);
+                    let (mut sums, mut total) = ([0.0; 4], 0.0);
+                    for (ky, kx) in (0..4).flat_map(|ky| (0..5).map(move |kx| (ky, kx))) {
+                        let px = pixel(kx, ky).unwrap();
+                        if nodata.is_some_and(|nd| nd.is_nodata(px)) {
+                            continue;
+                        }
+                        let w = pixel_overlap(x - half, x + half, kx)
+                            * pixel_overlap(y - half, y + half, ky);
+                        let alpha = f64::from(px[3]) * w;
+                        for ch in 0..3 {
+                            sums[ch] += f64::from(px[ch]) * alpha;
+                        }
+                        sums[3] += alpha;
+                        total += w;
+                    }
+
+                    let cursor = cursor_at(x, y, step);
+                    let got = sample_average_multi(&samplers, &[cursor], nodata, &chunk_map);
+                    let at = format!("stride {stride}, step {step}, {nodata:?} at ({x}, {y})");
+                    if sums[3] <= 0.0 {
+                        assert_eq!(got, [0; 4], "{at}");
+                        continue;
+                    }
+                    for ch in 0..4 {
+                        let divisor = if ch < 3 { sums[3] } else { total };
+                        let error = (f64::from(got[ch]) - sums[ch] / divisor).abs();
+                        assert!(error <= 0.5 + 1e-9, "{at}: {got:?}, {sums:?}, {total}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -778,7 +809,7 @@ mod tests {
 
     #[test]
     fn average_equals_bilinear_when_upsampling() {
-        let (mut samplers, chunk_map) = test_source();
+        let (samplers, chunk_map) = test_source();
         // Footprints from 1/64 of a source pixel up to exactly one source pixel.
         for step in [1.0 / 64.0, 0.25, 1.0] {
             // Positions inside, on the edges of, and just outside the raster.
@@ -787,8 +818,7 @@ mod tests {
                     let (x, y) = (xi as f64 * 0.1, yi as f64 * 0.1);
                     let c = cursor_at(x, y, step);
                     let average = sample_average_multi(&samplers, &[c], None, &chunk_map);
-                    let bilinear = sample_bilinear_opt(&mut samplers, 0, x, y, None, &chunk_map)
-                        .unwrap()
+                    let bilinear = sample_bilinear_opt(&samplers, 0, x, y, None, &chunk_map)
                         .unwrap_or([0, 0, 0, 0]);
                     for ch in 0..4 {
                         assert!(
