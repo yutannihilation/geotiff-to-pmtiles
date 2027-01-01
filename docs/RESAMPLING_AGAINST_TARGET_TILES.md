@@ -12,6 +12,7 @@ Relevant code paths:
 - `src/resample/georef.rs`
 - `src/resample/types.rs`
 - `src/resample/nodata.rs`
+- `src/convert/samples.rs`
 
 ## Big Picture
 
@@ -205,7 +206,7 @@ Nearest and bilinear read at most 4 source pixels no matter how much the source 
 4. RGB is averaged with premultiplied alpha; alpha is the weighted mean alpha.
 5. Across multiple sources, the footprint is filled in input order: each source adds its sums scaled so that it contributes the fraction of the footprint it covers, up to what earlier sources left uncovered. A pixel straddling the seam between two adjacent sources therefore averages both sides, while overlapping sources keep input-order priority (approximately, on the boundary of the earlier source).
 
-Rows of the box are read chunk segment by chunk segment (`for_each_pixel_in_row()`), and `compute_chunk_requirements()` widens its margin by the largest footprint of the tile (`source_margin()`, from the longest cell edges of the mapping grid) so all covered chunks are loaded.
+Rows of the box are read chunk segment by chunk segment (`for_each_row_segment()`), and `compute_chunk_requirements()` widens its margin by the largest footprint of the tile (`source_margin()`, from the longest cell edges of the mapping grid) so all covered chunks are loaded.
 
 ### 3.4 Nodata behavior
 
@@ -214,9 +215,9 @@ Rows of the box are read chunk segment by chunk segment (`for_each_pixel_in_row(
 - one value: grayscale (e.g. `0`)
 - three values: RGB (e.g. `255,255,255`)
 
-`NoDataSpec::is_nodata()` checks RGB channels only.
+`is_nodata()` in `src/convert/samples.rs` checks RGB channels only. It is called once per source pixel when a chunk is decoded, before samples are scaled to 8 bits, and the result is kept in `ChunkData::nodata_mask`. Pixels of chunks that are not in the chunk map are nodata, too.
 
-When a sampled pixel matches nodata:
+When a sampled pixel is nodata:
 
 - it is excluded from nearest/bilinear candidate sets
 - if no valid sample remains, output becomes transparent `[0,0,0,0]`

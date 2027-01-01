@@ -1,19 +1,87 @@
-/// Decoded chunk pixel data, normalized to u8.
+/// Decoded chunk pixel data, converted to u8.
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct ChunkData {
     pub(crate) width: usize,
     pub(crate) stride: usize,
     pub(crate) data: Vec<u8>,
+    /// Whether each pixel is nodata. Empty if there is none.
+    pub(crate) nodata_mask: Vec<bool>,
 }
 
 impl ChunkData {
-    /// Samples of `len` pixels of row `y` from `x`, or fewer if the data ends before. It is
-    /// shorter than the chunk if a sample is less than a byte.
+    /// `len` pixels of row `y` from `x`, or fewer if the data ends before. It is shorter than the
+    /// chunk if a sample is less than a byte.
     #[inline(always)]
-    pub(crate) fn row(&self, x: usize, y: usize, len: usize) -> &[u8] {
-        let start = (y * self.width + x) * self.stride;
-        let end = (start + len * self.stride).min(self.data.len());
-        self.data.get(start..end).unwrap_or_default()
+    pub(crate) fn row(&self, x: usize, y: usize, len: usize) -> PixelRow<'_> {
+        let start = y * self.width + x;
+        PixelRow {
+            stride: self.stride,
+            data: slice_clamped(&self.data, start * self.stride, len * self.stride),
+            nodata_mask: slice_clamped(&self.nodata_mask, start, len),
+        }
+    }
+}
+
+#[inline(always)]
+fn slice_clamped<T>(v: &[T], start: usize, len: usize) -> &[T] {
+    v.get(start..(start + len).min(v.len())).unwrap_or_default()
+}
+
+/// Consecutive pixels of a row of a chunk.
+#[derive(Clone, Copy)]
+pub(crate) struct PixelRow<'a> {
+    /// Samples per pixel.
+    pub(crate) stride: usize,
+    /// Samples of all pixels.
+    pub(crate) data: &'a [u8],
+    /// Whether each pixel is nodata. Empty if there is none.
+    pub(crate) nodata_mask: &'a [bool],
+}
+
+impl<'a> PixelRow<'a> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// The first `len` pixels, or all if there are fewer, and the rest.
+    #[inline(always)]
+    pub(crate) fn split_at(self, len: usize) -> (Self, Self) {
+        let data_len = len.saturating_mul(self.stride).min(self.data.len());
+        let (data, rest) = self.data.split_at(data_len);
+        let (nodata_mask, rest_mask) = self.nodata_mask.split_at(len.min(self.nodata_mask.len()));
+        let row = |data, nodata_mask| Self {
+            stride: self.stride,
+            data,
+            nodata_mask,
+        };
+        (row(data, nodata_mask), row(rest, rest_mask))
+    }
+
+    /// Index and RGBA of each pixel that is not nodata.
+    #[inline(always)]
+    pub(crate) fn valid_pixels(self) -> impl Iterator<Item = (usize, [u8; 4])> {
+        let mut data = self.data;
+        (0..)
+            .map_while(move |i| {
+                // Not `chunks_exact()`, whose division is slow compared to visiting 1 or 2 pixels.
+                let (px, rest) = data.split_at_checked(self.stride)?;
+                data = rest;
+                Some((i, px))
+            })
+            .filter(move |&(i, _)| self.nodata_mask.get(i) != Some(&true))
+            .map(|(i, px)| (i, to_rgba(px)))
+    }
+}
+
+/// Convert the samples of a pixel (gray or RGB, with or without alpha) to RGBA.
+#[inline(always)]
+pub(crate) fn to_rgba(px: &[u8]) -> [u8; 4] {
+    match *px {
+        [] => [0; 4],
+        [g] => [g, g, g, 255],
+        [g, a] => [g, g, g, a],
+        [r, g, b] => [r, g, b, 255],
+        [r, g, b, a, ..] => [r, g, b, a],
     }
 }
 
@@ -90,6 +158,7 @@ mod tests {
             width: 1,
             stride: 1,
             data: vec![value],
+            nodata_mask: Vec::new(),
         };
         let value = |map: &ChunkMap, key| map.get(&key).map(|chunk| chunk.data[0]);
 

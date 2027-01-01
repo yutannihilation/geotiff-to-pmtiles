@@ -30,7 +30,9 @@ Options:
       --src-crs <SRC_CRS>
           Source CRS as an EPSG code (e.g. "EPSG:4326") or a PROJ string. Overrides the CRS of the input files
       --nodata <NODATA>
-          NoData value, e.g. "0" or "255,255,255"
+          NoData value in the input files, e.g. "0", "-9999" or "255,255,255"
+      --range <MIN,MAX>
+          Values to map to 0 and 255 in the tiles, e.g. "0,4000". If omitted, it is the minimum and maximum of all input files. Ignored for 8-bit files, which are not scaled
       --min-zoom <MIN_ZOOM>
           Minimum zoom level. If omitted, it is auto-determined
       --max-zoom <MAX_ZOOM>
@@ -66,6 +68,9 @@ geotiff-to-pmtiles /path/to/*.tif
 # data tiles (e.g. DEM, land cover): lossless PNG + nearest
 geotiff-to-pmtiles --tile-format png --resampling nearest /path/to/*.tif
 
+# 16-bit or float data: map 0..4000 to 0..255 (default: minimum and maximum of all inputs)
+geotiff-to-pmtiles --range 0,4000 /path/to/*.tif
+
 # if CRS is missing, use --src-crs option
 geotiff-to-pmtiles --src-crs EPSG:6677 /path/to/*.tif
 ```
@@ -81,7 +86,16 @@ All tiles are 512×512 pixels. When using the tiles in a map viewer, set `tileSi
 | WebP lossless | Lossless | Medium | Medium | Data rasters with good compression |
 | PNG | Lossless | Largest | Fast | Data rasters (DEM, land cover) |
 
-**Important:** Lossy encoding (AVIF, WebP lossy) alters pixel values, which corrupts data tiles like DEM where exact values matter. For data rasters, use a lossless format (`png` or `webp-lossless`) with `--resampling nearest` to preserve original values.
+**Important:** Lossy encoding (AVIF, WebP lossy) alters pixel values, which corrupts data tiles like DEM where exact values matter. For data rasters, use a lossless format (`png` or `webp-lossless`) with `--resampling nearest` to preserve original values. This is possible only for 8-bit inputs, because other types are scaled to 8 bits (see below).
+
+### Inputs that are not 8-bit
+
+Tiles have 8 bits per band. Unsigned 8-bit inputs are used as they are. Values of all other types (e.g. 16-bit integers or floats) are scaled linearly to 0–255, in the same way for all input files and color bands:
+
+- By default, the minimum and maximum of all input files become 0 and 255. Nodata, NaN, infinite values and fully transparent pixels don't count. Finding them requires reading all files once more. The range is printed, and it depends on the input files.
+- With `--range MIN,MAX`, `MIN` becomes 0 and `MAX` becomes 255. Values outside are clamped. Use this to get the same colors in separate runs, to skip reading the files twice, or if a few outliers reduce the contrast.
+
+A band that is tagged as alpha (`ExtraSamples`) is scaled separately: the maximum of the type (16-bit), 255 (32-bit and 64-bit integers) or 1 (floats) is opaque. Other bands after the colors, e.g. near infrared, are ignored.
 
 ## Notes
 - If GeoTIFF georeferencing tags are missing, the tool falls back to adjacent world files (`.tfw`, `.TFW`, `.tifw`, `.TIFW`) when available.
@@ -96,7 +110,7 @@ All tiles are 512×512 pixels. When using the tiles in a map viewer, set `tileSi
   - If it was made with PROJ older than 9.8 (e.g. by GDAL), use `--src-crs "+proj=eqc +R=6378137 +nadgrids=@null"` for EPSG:4087. For a PROJ string whose datum is equivalent to WGS 84, add `+R=6378137 +nadgrids=@null` to it.
   - Otherwise, reproject the file first, e.g. with `gdal raster reproject -d EPSG:3857` (with PROJ 9.8 or later, or with an older one if the file was made with it).
 - Miller Cylindrical on an ellipsoid (`+proj=mill` in a PROJ string) is not supported either. Use `--src-crs "+proj=mill +R_A +datum=WGS84"` for ESRI:54003.
-- `--nodata` supports values like `0` or `255,255,255` and maps nodata output to alpha `0`. Since JPEG is lossy, pixels near the nodata area of JPEG-compressed files may not match the value exactly, which can leave specks along the edges.
+- `--nodata` supports values like `0`, `-9999`, `nan` or `255,255,255` and maps nodata output to alpha `0`. It is compared with the original values in the input files, before they are scaled to 8 bits. If omitted, the `GDAL_NODATA` tag of the files is used. NaN is always nodata. Since JPEG is lossy, pixels near the nodata area of JPEG-compressed files may not match the value exactly, which can leave specks along the edges.
 - Resampling methods:
   - `nearest`: chooses nearest valid sample.
   - `bilinear`: weighted interpolation that ignores invalid/nodata neighbors.
@@ -111,12 +125,18 @@ features are intentionally unsupported to keep the codebase simple:
   (`PlanarConfiguration=1`) is supported. Separate-plane TIFFs
   (`PlanarConfiguration=2`) are rejected at load time. Most GeoTIFF writers
   default to chunky.
+- **Sparse files** — Files in which some tiles or strips are missing, e.g.
+  written by GDAL with `SPARSE_OK=TRUE`, are rejected at load time.
 - **Some kinds of YCbCr color** — Usual JPEG-compressed YCbCr files are
   supported and converted to RGB. YCbCr files are rejected at load time if they
   are not 8-bit, have non-standard `YCbCrCoefficients` (other than ITU-R BT.601),
   or combine chroma subsampling with compression other than JPEG.
+- **RGB with alpha after another extra band** — If the photometric
+  interpretation is RGB, alpha is used only if it is the 4th band. It is ignored
+  after e.g. near infrared, so the pixels are opaque. Select the bands beforehand,
+  e.g. with `gdal_translate -b 1 -b 2 -b 3 -b 5`.
 
-If you encounter one of these, convert the file beforehand with GDAL:
+If you encounter one of the first three, convert the file beforehand with GDAL:
 
 ```sh
 # Re-encode to Deflate, chunky layout
