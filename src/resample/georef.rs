@@ -43,8 +43,8 @@ pub(crate) fn source_bounds_merc(
     // Without wrapping, the edges are parallel to meridians and parallels, or the raster is
     // rotated. The corners are the extremes in both cases.
     let steps = if wraps { EDGE_STEPS } else { 1 };
-    // Corner coordinates in raster pixel space, adjusted for pixel-is-point/pixel-is-area offset.
-    let (left, top) = (georef.raster_offset, georef.raster_offset);
+    // Corner coordinates in raster pixel space, half a pixel away from the pixel centers.
+    let (left, top) = (-0.5, -0.5);
     let (right, bottom) = (left + width as f64, top + height as f64);
     let corners =
         [(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x, y)| Pt { x, y });
@@ -110,7 +110,7 @@ pub(crate) fn pixel_width_merc(
     height: usize,
 ) -> Result<f64, Box<dyn std::error::Error>> {
     let crs = &georef.source_crs;
-    let (column, row) = (width as f64 / 2.0, height as f64 / 2.0);
+    let (column, row) = ((width as f64 - 1.0) / 2.0, (height as f64 - 1.0) / 2.0);
     let merc_x = |x, y| {
         let p = georef.forward.apply(Pt { x, y });
         crs.to_web_mercator(p.x, p.y).map(|(x, _)| x)
@@ -315,17 +315,17 @@ fn read_georef_from_decoder<R: std::io::Read + std::io::Seek>(
         );
     };
 
-    // RasterType=PixelIsPoint (or world-file semantics) is modeled via half-pixel shift.
-    let raster_offset = if used_tfw || raster_type == Some(2) {
-        -0.5
+    // Integers are pixel centers for PixelIsPoint and world files, but pixel corners for
+    // PixelIsArea.
+    let forward = if used_tfw || raster_type == Some(2) {
+        forward
     } else {
-        0.0
+        forward.corner_to_center()
     };
 
     Ok(Georef {
         source_crs,
         forward,
-        raster_offset,
     })
 }
 
@@ -449,7 +449,6 @@ mod tests {
                 scale_x: 0.0005,
                 scale_y: 0.0005,
             },
-            raster_offset: 0.0,
         }
     }
 
@@ -548,7 +547,6 @@ mod tests {
                 scale_x: 100.0,
                 scale_y: 100.0,
             },
-            raster_offset: 0.0,
         }
     }
 

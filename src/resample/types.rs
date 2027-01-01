@@ -205,6 +205,25 @@ impl GeoTransform {
             }
         }
     }
+
+    /// Convert a transform whose integer raster coordinates are pixel corners into one whose
+    /// integer raster coordinates are pixel centers.
+    pub(crate) fn corner_to_center(mut self) -> Self {
+        let first_center = self.apply(Pt { x: 0.5, y: 0.5 });
+        match &mut self {
+            GeoTransform::TiePointAndPixelScale {
+                raster_x, raster_y, ..
+            } => {
+                *raster_x -= 0.5;
+                *raster_y -= 0.5;
+            }
+            GeoTransform::Affine { t2, t5, .. } => {
+                *t2 = first_center.x;
+                *t5 = first_center.y;
+            }
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -224,8 +243,8 @@ impl NoDataSpec {
 
 pub(crate) struct Georef {
     pub(crate) source_crs: Crs,
+    /// Raster → source CRS. Pixel centers are at integer raster coordinates for all inputs.
     pub(crate) forward: GeoTransform,
-    pub(crate) raster_offset: f64,
 }
 
 #[cfg(test)]
@@ -245,8 +264,8 @@ impl Georef {
                 model_y: upper_left.1,
                 scale_x,
                 scale_y,
-            },
-            raster_offset: 0.0,
+            }
+            .corner_to_center(),
         }
     }
 }
@@ -615,6 +634,32 @@ mod tests {
         let roundtrip = inv.apply(mapped);
         assert_close(roundtrip.x, p.x);
         assert_close(roundtrip.y, p.y);
+    }
+
+    #[test]
+    fn corner_to_center_moves_integers_to_pixel_centers() {
+        let affine = GeoTransform::Affine {
+            t0: 2.0,
+            t1: 1.0,
+            t2: 10.0,
+            t3: -1.0,
+            t4: 3.0,
+            t5: 20.0,
+        };
+        let tie_point = GeoTransform::TiePointAndPixelScale {
+            raster_x: 3.0,
+            raster_y: 4.0,
+            model_x: 100.0,
+            model_y: 200.0,
+            scale_x: 2.0,
+            scale_y: 5.0,
+        };
+        for t in [affine, tie_point] {
+            let expected = t.apply(Pt { x: 7.5, y: 2.5 });
+            let p = t.corner_to_center().apply(Pt { x: 7.0, y: 2.0 });
+            assert_close(p.x, expected.x);
+            assert_close(p.y, expected.y);
+        }
     }
 
     #[test]
