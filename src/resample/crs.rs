@@ -1,7 +1,7 @@
 //! Source CRS: resolves EPSG codes and PROJ strings, and transforms coordinates
 //! to and from Web Mercator.
 
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{FRAC_PI_2, TAU};
 use std::sync::LazyLock;
 
 use epsg_utils::crs::{AuthorityId, Crs as CrsDefinition, Datum, SingleCrs};
@@ -121,8 +121,10 @@ impl Crs {
     }
 
     fn new(name: String, proj_string: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let proj = Proj::from_proj_string(proj_string)
-            .map_err(|e| format!("CRS `{name}` is not supported: {e}"))?;
+        let parse = |s: &str| {
+            Proj::from_proj_string(s).map_err(|e| format!("CRS `{name}` is not supported: {e}"))
+        };
+        let mut proj = parse(proj_string)?;
         // proj4rs uses a sphere of the semi-major axis for these, but PROJ does not
         let workaround = match proj.projname() {
             "eqc" => Some(
@@ -139,6 +141,13 @@ impl Crs {
                 proj.projname()
             )
             .into());
+        }
+        // The edges of these projections are ±180°. Do not wrap coordinates beyond them.
+        if matches!(proj.projname(), "merc" | "webmerc" | "eqc" | "cea")
+            && proj.longitude_of_origin() == 0.0
+            && proj.from_greenwich() == 0.0
+        {
+            proj = parse(&format!("{proj_string} +over"))?;
         }
         let null_grid = proj_string
             .split_whitespace()
@@ -166,21 +175,39 @@ impl Crs {
         ))
     }
 
+    /// The result can be slightly outside of the world: the edges of a raster can exceed
+    /// ±180° or ±90° by half a pixel or by a rounding error, and must not flip to the
+    /// opposite side.
     pub(crate) fn to_web_mercator(
         &self,
         x: f64,
         y: f64,
     ) -> Result<(f64, f64), Box<dyn std::error::Error>> {
-        let (x, y) = if self.proj.is_latlong() {
-            (x.to_radians(), y.to_radians())
+        let clamp_latitude = |lat: f64| lat.clamp(-FRAC_PI_2, FRAC_PI_2);
+        let (lon, lat) = if self.proj.is_latlong() {
+            // Half a pixel is a few degrees at most
+            if y.abs() > 100.0 {
+                return Err(format!(
+                    "latitude {y} is out of range. The coordinates are probably not in degrees, i.e. {} is not the right CRS",
+                    self.name
+                )
+                .into());
+            }
+            let x = x.to_radians();
+            // A datum shift fails beyond the poles
+            let y = clamp_latitude(y.to_radians());
+            let (lon, lat) = transform(&self.proj, self.wgs84, x, y)?;
+            (nearest_longitude(lon, x), lat)
         } else {
-            (x, y)
+            let (lon, lat) = transform(&self.proj, self.wgs84, x, y)?;
+            if self.proj.from_greenwich() == 0.0 {
+                (lon, lat)
+            } else {
+                // proj4rs wraps longitudes before it adds the prime meridian
+                (nearest_longitude(lon, 0.0), lat)
+            }
         };
-        let (mut lon, lat) = transform(&self.proj, self.wgs84, x, y)?;
-        // Allow a tiny overshoot so that 180° does not flip to -180°.
-        if lon.abs() > PI + 1e-12 {
-            lon = (lon + PI).rem_euclid(TAU) - PI;
-        }
+        let lat = clamp_latitude(lat);
         finite(EARTH_RADIUS * lon, EARTH_RADIUS * lat.tan().asinh())
     }
 
@@ -192,9 +219,8 @@ impl Crs {
         let (lon, lat) = web_mercator_to_lonlat_radians(x, y);
         let (x, y) = transform(self.wgs84, &self.proj, lon, lat)?;
         if self.proj.is_latlong() {
-            // A datum shift can flip the sign at the antimeridian, which would tear
-            // the tile apart. Stay on the side where the point came from.
-            let x = x + TAU * ((lon - x) / TAU).round();
+            // Otherwise, the tile would be torn apart at the antimeridian.
+            let x = nearest_longitude(x, lon);
             finite(x.to_degrees(), y.to_degrees())
         } else {
             finite(x, y)
@@ -212,6 +238,14 @@ pub(crate) fn web_mercator_to_lonlat(x: f64, y: f64) -> (f64, f64) {
 // ±180° (the edge of the outermost tiles) and rejects the poles.
 fn web_mercator_to_lonlat_radians(x: f64, y: f64) -> (f64, f64) {
     (x / EARTH_RADIUS, (y / EARTH_RADIUS).sinh().atan())
+}
+
+/// The equivalent of `lon` nearest to `reference`. Angles are in radians.
+///
+/// With the longitude before a datum shift as `reference`, it undoes the flip between
+/// 180° and -180° that the shift can cause.
+fn nearest_longitude(lon: f64, reference: f64) -> f64 {
+    lon + TAU * ((reference - lon) / TAU).round()
 }
 
 /// Transform a point between CRSs. Angles are in radians.
@@ -325,6 +359,7 @@ fn has_datum_shift(proj_string: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resample::ORIGIN_SHIFT as EDGE;
 
     /// Expected values are from PROJ 9.8.1.
     #[test]
@@ -459,9 +494,33 @@ mod tests {
         }
     }
 
+    /// Bonaire has almost the same coordinates as WGS 84, but on a different
+    /// ellipsoid. Expected values are from PROJ 9.8.1.
+    #[test]
+    fn bonaire_matches_proj() {
+        let cases = [
+            ("EPSG:10758", -68.3, 12.16, -7603121.258413, 1363922.595709),
+            (
+                "EPSG:10759",
+                17964.0,
+                19139.0,
+                -7603120.855649,
+                1363922.505485,
+            ),
+        ];
+        for (def, x, y, merc_x, merc_y) in cases {
+            let crs = Crs::parse(def).unwrap();
+            let (mx, my) = crs.to_web_mercator(x, y).unwrap();
+            // Not exact because +towgs84 approximates the rotation, which is large
+            assert!(
+                (mx - merc_x).hypot(my - merc_y) < 0.1,
+                "{def}: got ({mx}, {my})"
+            );
+        }
+    }
+
     #[test]
     fn antimeridian_and_poles_do_not_wrap_or_fail() {
-        const EDGE: f64 = EARTH_RADIUS * PI;
         for def in [
             "EPSG:4326",
             "EPSG:6668",
@@ -483,6 +542,78 @@ mod tests {
         assert!((x - EDGE).abs() < 1e-6 && y > EDGE);
         let (x, _) = wgs84.to_web_mercator(-180.0, -90.0).unwrap();
         assert!((x + EDGE).abs() < 1e-6);
+    }
+
+    #[test]
+    fn raster_edges_slightly_outside_of_the_world_do_not_flip() {
+        // (CRS, x of 180°, y beyond the pole if the projection has one)
+        for (def, x_180, y) in [
+            ("EPSG:3857", EDGE, None),
+            (
+                "+proj=merc +a=6378137 +b=6378137 +nadgrids=@null",
+                EDGE,
+                None,
+            ),
+            ("EPSG:3395", EDGE, None),
+            (
+                "+proj=eqc +R=6378137 +nadgrids=@null",
+                EDGE,
+                Some(EDGE / 2.0 + 50_000.0),
+            ),
+            ("EPSG:6933", 17_367_530.445, None),
+        ] {
+            let crs = Crs::parse(def).unwrap();
+            for sign in [1.0, -1.0] {
+                // Rounding error, and half a pixel
+                for overshoot in [0.02, 50_000.0] {
+                    let (x, _) = crs
+                        .to_web_mercator(sign * (x_180 + overshoot), 0.0)
+                        .unwrap();
+                    assert!(x * sign > EDGE, "{def}: {x}");
+                }
+                if let Some(y) = y {
+                    let (_, y) = crs.to_web_mercator(0.0, sign * y).unwrap();
+                    assert!(y * sign > EDGE, "{def}: {y}");
+                }
+            }
+        }
+        for def in [
+            "EPSG:4326",
+            "+proj=longlat +ellps=intl +towgs84=59.47,-5.04,187.44",
+        ] {
+            let crs = Crs::parse(def).unwrap();
+            for sign in [1.0, -1.0] {
+                for overshoot in [1e-6, 0.25] {
+                    let lon = sign * (180.0 + overshoot);
+                    let (x, _) = crs.to_web_mercator(lon, 0.0).unwrap();
+                    let got = web_mercator_to_lonlat(x, 0.0).0;
+                    assert!((got - lon).abs() < 0.01, "{def}: {lon} -> {got}");
+
+                    let lat = sign * (90.0 + overshoot);
+                    let (_, y) = crs.to_web_mercator(10.0, lat).unwrap();
+                    assert!(y * sign > EDGE, "{def}: {lat} -> {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn longitude_is_normalized_with_prime_meridian() {
+        // Ferro is 17°40' west of Greenwich, so the central meridian is -181°
+        let crs = Crs::parse("+proj=tmerc +lon_0=-163.3333333 +pm=ferro +datum=WGS84").unwrap();
+        let (x, y) = crs.to_web_mercator(0.0, 0.0).unwrap();
+        let (lon, _) = web_mercator_to_lonlat(x, y);
+        assert!((lon - 179.0).abs() < 1e-6, "{lon}");
+    }
+
+    #[test]
+    fn rejects_metres_in_geographic_crs() {
+        // With and without a datum shift
+        for def in ["EPSG:4301", "EPSG:4326"] {
+            let crs = Crs::parse(def).unwrap();
+            let e = crs.to_web_mercator(-12000.0, -35000.0).unwrap_err();
+            assert!(e.to_string().contains("not in degrees"), "{e}");
+        }
     }
 
     fn parse_error(def: &str) -> String {
@@ -507,6 +638,7 @@ mod tests {
     fn notes_only_approximate_shifts() {
         let note = |def| Crs::parse(def).unwrap().approximate_shift_note();
         assert!(note("EPSG:30169").unwrap().contains("Tokyo"));
+        assert!(note("EPSG:10758").unwrap().contains("Bonaire"));
         assert!(note("EPSG:6677").is_none());
         assert!(note("+proj=longlat +ellps=bessel +towgs84=-146,507,680").is_none());
     }
