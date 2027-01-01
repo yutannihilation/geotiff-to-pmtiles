@@ -130,7 +130,7 @@ impl Crs {
             // PROJ older than 9.8 used the same sphere, and a file does not say which
             // version made it
             "eqc" => Some(format!(
-                "If the file was made with PROJ older than 9.8 (e.g. by GDAL), use --src-crs \"{} +R={} +nadgrids=@null\". Otherwise, reproject it to another CRS first, e.g. with `gdalwarp -t_srs EPSG:3857` (requires PROJ 9.8 or later)",
+                "If the file was made with PROJ older than 9.8 (e.g. by GDAL), use --src-crs \"{} +R={} +nadgrids=@null\". Otherwise, reproject it to another CRS first, e.g. with `gdal raster reproject -d EPSG:3857` (requires PROJ 9.8 or later)",
                 proj_string.trim_end_matches(" +type=crs"),
                 proj.ellipse_parameters().0,
             )),
