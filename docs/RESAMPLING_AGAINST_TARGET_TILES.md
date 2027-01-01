@@ -127,14 +127,14 @@ Inside `render_tile_chunked()` (`src/convert/render.rs`), each output tile is re
 
 For each output row `j`:
 
-1. `v = j / (TILE_SIZE - 1)`
+1. `v = (j + 0.5) / TILE_SIZE`, the center of the pixel
 2. Interpolate left and right raster points on tile edges:
    - `left = lerp(UL, LL, v)`
    - `right = lerp(UR, LR, v)`
 3. Compute per-column increments:
-   - `dx = (right.x - left.x) / (TILE_SIZE - 1)`
-   - `dy = (right.y - left.y) / (TILE_SIZE - 1)`
-4. Walk across columns by repeated addition (`x += dx`, `y += dy`).
+   - `dx = (right.x - left.x) / TILE_SIZE`
+   - `dy = (right.y - left.y) / TILE_SIZE`
+4. Start at the center of the first pixel, `left + (dx, dy) / 2`, and walk across columns by repeated addition (`x += dx`, `y += dy`).
 
 This means each output pixel `(i, j)` gets a source-space floating coordinate `(x, y)`.
 
@@ -199,7 +199,7 @@ Function chain:
 
 Nearest and bilinear read at most 4 source pixels no matter how much the source is shrunk, so at zoom levels below native resolution most source pixels are skipped and fine detail aliases. Average reads all of them.
 
-1. Besides the column step `(dx, dy)`, each row cursor tracks the source-space step to the next output row. Inside one cell of the tile's mapping grid the position is interpolated bilinearly between the cell's corners, so that row step is `lerp(LL - UL, LR - UR, lu) * cells / (TILE_SIZE - 1)` (`lu` is the position across the cell): it changes linearly along the row and is updated by addition like `x` and `y`, and is re-seeded together with them when the cursor enters the next cell.
+1. Besides the column step `(dx, dy)`, each row cursor tracks the source-space step to the next output row. Inside one cell of the tile's mapping grid the position is interpolated bilinearly between the cell's corners, so that row step is `lerp(LL - UL, LR - UR, lu) * cells / TILE_SIZE` (`lu` is the position across the cell): it changes linearly along the row and is updated by addition like `x` and `y`, and is re-seeded together with them when the cursor enters the next cell.
 2. The two steps span the output pixel's footprint. Its axis-aligned bounding box has half-extents `(|dx| + |row_dx|) / 2` and `(|dy| + |row_dy|) / 2` around `(x, y)`. Each half-extent is at least 0.5 source pixels, which makes the weights equal to bilinear's when upsampling.
 3. Each source pixel overlapping the box is weighted by its overlap area. Out-of-bounds and nodata pixels are skipped and weights renormalized.
 4. RGB is averaged with premultiplied alpha; alpha is the weighted mean alpha.
