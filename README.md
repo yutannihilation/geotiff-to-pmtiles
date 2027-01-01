@@ -83,7 +83,7 @@ Tiles have 8 bits per band. Unsigned 8-bit inputs are used as they are. Values o
 - By default, the minimum and maximum of all input files become 0 and 255. Nodata, NaN, infinite values and fully transparent pixels don't count. Finding them requires reading all files once more. The range is printed, and it depends on the input files.
 - With `--range MIN,MAX`, `MIN` becomes 0 and `MAX` becomes 255. Values outside are clamped. Use this to get the same colors in separate runs, to skip reading the files twice, or if a few outliers reduce the contrast.
 
-An alpha band is scaled separately: the maximum of the type (16-bit), 255 (32-bit and 64-bit integers) or 1 (floats) is opaque.
+A band that is tagged as alpha (`ExtraSamples`) is scaled separately: the maximum of the type (16-bit), 255 (32-bit and 64-bit integers) or 1 (floats) is opaque. Other bands after the colors, e.g. near infrared, are ignored.
 
 ## Notes
 - If GeoTIFF georeferencing tags are missing, the tool falls back to adjacent world files (`.tfw`, `.TFW`, `.tifw`, `.TIFW`) when available.
@@ -117,8 +117,12 @@ features are intentionally unsupported to keep the codebase simple:
   supported and converted to RGB. YCbCr files are rejected at load time if they
   are not 8-bit, have non-standard `YCbCrCoefficients` (other than ITU-R BT.601),
   or combine chroma subsampling with compression other than JPEG.
+- **RGB with alpha after another extra band** — If the photometric
+  interpretation is RGB, alpha is used only if it is the 4th band. It is ignored
+  after e.g. near infrared, so the pixels are opaque. Select the bands beforehand,
+  e.g. with `gdal_translate -b 1 -b 2 -b 3 -b 5`.
 
-If you encounter one of these, convert the file beforehand with GDAL:
+If you encounter one of the first two, convert the file beforehand with GDAL:
 
 ```sh
 # Re-encode to Deflate, chunky layout

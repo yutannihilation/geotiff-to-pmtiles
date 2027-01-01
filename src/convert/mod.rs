@@ -251,14 +251,19 @@ fn read_chunks(
         let source = &mut sources[*source_idx];
 
         for &chunk_idx in chunk_indices.iter() {
-            let chunk = source.decoder.read_chunk(chunk_idx)?;
+            let chunk =
+                source
+                    .format
+                    .read_chunk(&mut source.decoder, chunk_idx, conversion.nodata)?;
+            // Pixels of chunks that are not in the map are nodata.
+            let Some(chunk) = chunk else { continue };
             let size = source.layout.chunk_data_dimensions(chunk_idx);
             chunk_map.insert(
                 ChunkKey {
                     source_idx: *source_idx,
                     chunk_idx,
                 },
-                convert_chunk(chunk, size, source.format, conversion),
+                convert_chunk(chunk, size, &source.format, conversion),
             );
         }
     }
@@ -684,7 +689,7 @@ mod tests {
     use pmtiles::PmTilesReader;
     use std::num::NonZeroU64;
     use tiff::encoder::{Rational, TiffEncoder, TiffValue, colortype};
-    use tiff::tags::Tag;
+    use tiff::tags::{self, PhotometricInterpretation, Tag};
 
     /// 1° of longitude in Web Mercator metres.
     const DEGREE: f64 = WORLD_WIDTH / 360.0;
@@ -1438,6 +1443,75 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[test]
+    fn white_is_zero_uses_the_original_values() {
+        struct WhiteIsZero16;
+        impl colortype::ColorType for WhiteIsZero16 {
+            type Inner = u16;
+            const TIFF_VALUE: PhotometricInterpretation = PhotometricInterpretation::WhiteIsZero;
+            const BITS_PER_SAMPLE: &'static [u16] = &[16];
+            const SAMPLE_FORMAT: &'static [tags::SampleFormat] = &[tags::SampleFormat::Uint];
+
+            fn horizontal_predict(_: &[u16], _: &mut Vec<u16>) {
+                unreachable!()
+            }
+        }
+
+        // 100 to 139 from west to east, and nodata in the north
+        let rasters = [DegreeRaster::new::<WhiteIsZero16, _>(
+            "white_is_zero",
+            false,
+            (10.0, 50.0),
+            (40, 40),
+            None,
+            |x, y| [if y < 10 { 0 } else { 100 + x as u16 }],
+        )];
+        for range in [None, Some("100,139")] {
+            check_converted_tile(&rasters, Some("0"), range, |x, y| {
+                (y >= 10).then_some(255 - (f64::from(x) / 39.0 * 255.0).round() as u8)
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn missing_chunks_are_nodata_or_zero() {
+        // The first 10 rows, each of which is a chunk, are not in the file.
+        let value = |x: u32, y: u32| if y < 10 { 0 } else { 1000 + x as u16 };
+        let rasters = [DegreeRaster::new::<colortype::Gray16, _>(
+            "missing_chunks",
+            false,
+            (10.0, 50.0),
+            (40, 40),
+            None,
+            |x, y| [value(x, y)],
+        )];
+        let path = &rasters[0].0;
+        let mut file = std::fs::read(path).unwrap();
+        let mut decoder = Decoder::new(std::io::Cursor::new(&file)).unwrap();
+        let offsets: Vec<u8> = decoder
+            .get_tag_u64_vec(Tag::StripOffsets)
+            .unwrap()
+            .into_iter()
+            .flat_map(|offset| (offset as u32).to_ne_bytes())
+            .collect();
+        let at = file
+            .windows(offsets.len())
+            .position(|bytes| bytes == offsets)
+            .unwrap();
+        file[at..][..10 * size_of::<u32>()].fill(0);
+        std::fs::write(path, file).unwrap();
+
+        check_converted_tile(&rasters, None, None, |x, y| {
+            Some((f64::from(value(x, y)) / 1039.0 * 255.0).round() as u8)
+        })
+        .unwrap();
+        check_converted_tile(&rasters, Some("7"), None, |x, y| {
+            (y >= 10).then_some((f64::from(x) / 39.0 * 255.0).round() as u8)
+        })
+        .unwrap();
     }
 
     #[test]
