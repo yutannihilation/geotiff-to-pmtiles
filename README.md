@@ -40,9 +40,9 @@ Options:
       --tile-format <TILE_FORMAT>
           Tile image format [default: avif] [possible values: avif, png, webp-lossless, webp-lossy]
       --quality <AVIF_QUALITY>
-          AVIF quality in the range 1..=100 (higher is better quality, larger files). Ignored for PNG [default: 55]
+          AVIF quality in the range 1..=100 (higher is better quality, larger files). Ignored for other formats [default: 55]
       --speed <AVIF_SPEED>
-          AVIF speed in the range 1..=10 (lower is slower but better compression). Ignored for PNG [default: 4]
+          AVIF speed in the range 1..=10 (lower is slower but better compression). Ignored for other formats [default: 4]
       --png-compression <PNG_COMPRESSION>
           PNG compression preset. Ignored for other formats [default: balanced] [possible values: fast, balanced, high]
       --webp-quality <WEBP_QUALITY>
