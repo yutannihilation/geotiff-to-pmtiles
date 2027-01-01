@@ -6,7 +6,7 @@ This document describes the current conversion/resampling strategy used by `geot
 
 1. Expand input path(s): a single file or a glob pattern.
 2. Load each raster and georeference transform.
-3. Reproject source corners into Web Mercator (`EPSG:3857`).
+3. Reproject source edges into Web Mercator (`EPSG:3857`).
 4. Build tile coverage from union extent.
 5. For each tile, build a piecewise-bilinear tile → source raster mapping (see below).
 6. Render a `512x512` RGBA image.
@@ -25,8 +25,28 @@ CRS is read from `GeoKeyDirectoryTag`; when missing, `--src-crs` is required.
 ## Tile Selection
 
 - Minimum/base zoom is chosen so one tile edge is at least the largest side of the source union extent.
+- The extent beyond ±85.05° of latitude, where there are no tiles, doesn't count.
 - This yields 1–4 base tiles in most cases.
 - For `convert`, default range is `min_zoom..=min_zoom+3` unless overridden.
+- Longitudes of a source can be outside of ±180° (e.g. 0° to 360°). Its bounds are split at
+  the antimeridians, and each part is moved by a multiple of 360° to where the tiles are.
+  To render a tile, its bounds are moved back. A tile that needs several parts (e.g. the one
+  with the seam of a 0° to 360° raster) gets a mapping for each, as if they were different sources.
+- Most projected CRSs have the same coordinates for longitudes that differ by 360°, and the
+  inverse projection returns longitudes within ±180°, which jump at the antimeridian. To get
+  continuous bounds, the edge of the raster is followed in 64 steps per side, and each
+  longitude is moved by a multiple of 360° to be closest to the previous one. The path is
+  slightly inside of the edge, because the longitude jumps by 180° at a pole on the edge.
+  Tile bounds are not moved back for these CRSs, and a source is used only once per tile.
+- A raster that contains a pole (e.g. EPSG:3031) has no such continuous range. Its bounds are
+  the whole width of the world and reach to the pole. The same applies if the range is 360°
+  or more.
+- An excess of half a pixel or less is not a part of its own.
+- The base zoom and the center are chosen from the smallest arc around the world that contains
+  all parts, so data across the antimeridian doesn't start at z0, whether it is in one file or
+  in several ones, and however their longitudes are written.
+- The bounds in the PMTiles header can't cross the antimeridian. They are -180° to 180° if a
+  source does.
 
 ## Tile → Source Mapping
 

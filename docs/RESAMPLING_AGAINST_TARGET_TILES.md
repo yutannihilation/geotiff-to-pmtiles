@@ -58,7 +58,7 @@ Georeference priority in `read_georef()`:
 2. `ModelPixelScaleTag + ModelTiepointTag`
 3. adjacent world file (`.tfw`, `.TFW`, `.tifw`, `.TIFW`)
 
-A small but important detail is `raster_offset` (`0.0` or `-0.5`) for PixelIsArea vs PixelIsPoint/world-file semantics (`src/resample/georef.rs`).
+A small but important detail is that integer raster coordinates are pixel corners for PixelIsArea, but pixel centers for PixelIsPoint and world files. The samplers expect pixel centers, so the geotransform of PixelIsArea rasters is shifted by half a pixel when it is read (`GeoTransform::corner_to_center()` in `src/resample/types.rs`).
 
 ### 1.2 Convert source image corners to Web Mercator
 
