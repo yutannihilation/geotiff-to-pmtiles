@@ -425,7 +425,6 @@ dependencies = [
  "clap",
  "epsg-utils",
  "glob",
- "half",
  "image-webp",
  "pmtiles",
  "png",

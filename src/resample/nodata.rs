@@ -1,4 +1,4 @@
-use super::{NoDataSpec, NoDataValue};
+use super::NoDataSpec;
 
 /// Parse one value (gray) or three comma-separated ones (RGB), e.g. `"-9999"`, `"255.0"`, `"nan"`
 /// or `"255,255,255"`. Whether an input file can have the value depends on its sample type.
@@ -18,7 +18,7 @@ pub(crate) fn parse_nodata(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::parse)
-        .collect::<Result<Vec<NoDataValue>, _>>()
+        .collect::<Result<Vec<f64>, _>>()
         .map_err(|_| format!("invalid --nodata value: {value}"))?;
     match parts[..] {
         [v] => Ok(Some(NoDataSpec([v; 3]))),
@@ -32,9 +32,7 @@ mod tests {
     use super::*;
 
     fn parse(value: &str) -> Option<[f64; 3]> {
-        parse_nodata(Some(value))
-            .unwrap()
-            .map(|spec| spec.0.map(|v| v.float))
+        parse_nodata(Some(value)).unwrap().map(|spec| spec.0)
     }
 
     #[test]
@@ -61,22 +59,6 @@ mod tests {
         assert_eq!(parse("0.0"), Some([0.0; 3]));
         assert_eq!(parse("255.0"), Some([255.0; 3]));
         assert_eq!(parse("1.0, 2.0, 3.0"), Some([1.0, 2.0, 3.0]));
-    }
-
-    #[test]
-    fn keeps_integers_exact() {
-        for (value, expected) in [
-            ("-9007199254740993", Some(-9007199254740993)),
-            ("18446744073709551615", Some(u64::MAX.into())),
-            ("255.0", Some(255)),
-            ("1e3", Some(1000)),
-            ("0.5", None),
-            ("nan", None),
-            ("-inf", None),
-        ] {
-            let spec = parse_nodata(Some(value)).unwrap().unwrap();
-            assert_eq!(spec.0[0].integer, expected, "{value}");
-        }
     }
 
     #[test]

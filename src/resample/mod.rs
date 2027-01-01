@@ -23,7 +23,7 @@ pub(crate) use inputs::load_source_metadata;
 pub(crate) use nodata::parse_nodata;
 pub(crate) use render::{encode_avif, encode_png, encode_webp, make_avif_encoder};
 pub(crate) use types::{
-    Bounds, GeoTransform, Georef, NoDataSpec, NoDataValue, ORIGIN_SHIFT, Pt, SourceMetadata,
-    TileBounds, TileMapping, WORLD_WIDTH, lerp, nearest_x, smallest_arc, tile_bounds_webmerc,
-    webmerc_to_tile, zoom_for_tile_size,
+    Bounds, GeoTransform, Georef, NoDataSpec, ORIGIN_SHIFT, Pt, SourceMetadata, TileBounds,
+    TileMapping, WORLD_WIDTH, lerp, nearest_x, smallest_arc, tile_bounds_webmerc, webmerc_to_tile,
+    zoom_for_tile_size,
 };

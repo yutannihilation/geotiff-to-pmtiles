@@ -26,7 +26,9 @@ use self::cache::{ChunkKey, ChunkMap};
 use self::decoders::{DecoderPool, SourceDecoder};
 use self::render::{render_tile_chunked, source_margin};
 pub use self::samples::ValueRange;
-use self::samples::{SampleConversion, SampleFormat, convert_chunk, resolve_nodata, resolve_range};
+use self::samples::{
+    SampleConversion, SampleFormat, convert_chunk, read_chunk, resolve_nodata, resolve_range,
+};
 use self::source::{ChunkLayout, ChunkedTiffSampler, SourceFile, SourceSampler};
 
 /// Default batch size for tile processing. Controls memory: each batch pre-loads
@@ -251,7 +253,7 @@ fn read_chunks(
 
     let chunks = decoders.map_chunks(&missing, |decoder, key| {
         let format = &sources[key.source_idx].format;
-        let (chunk, size) = format.read_chunk(decoder, key.chunk_idx)?;
+        let (chunk, size) = read_chunk(decoder, key.chunk_idx)?;
         Ok(convert_chunk(chunk, size, format, conversion))
     })?;
     chunk_map.extend(missing.into_iter().zip(chunks));
@@ -667,7 +669,6 @@ mod tests {
     use pmtiles::PmTilesReader;
     use std::num::NonZeroU64;
     use tiff::encoder::{Rational, TiffEncoder, TiffValue, colortype};
-    use tiff::tags::{self, PhotometricInterpretation};
 
     /// 1° of longitude in Web Mercator metres.
     const DEGREE: f64 = WORLD_WIDTH / 360.0;
@@ -1552,37 +1553,6 @@ mod tests {
             let rasters = [raster(name, nodata_in_file, tag)];
             check_converted_tile(&rasters, option, None, |x, y| {
                 (y >= 10).then_some((f64::from(x) / 39.0 * 255.0).round() as u8)
-            })
-            .unwrap();
-        }
-    }
-
-    #[test]
-    fn white_is_zero_uses_the_original_values() {
-        struct WhiteIsZero16;
-        impl colortype::ColorType for WhiteIsZero16 {
-            type Inner = u16;
-            const TIFF_VALUE: PhotometricInterpretation = PhotometricInterpretation::WhiteIsZero;
-            const BITS_PER_SAMPLE: &'static [u16] = &[16];
-            const SAMPLE_FORMAT: &'static [tags::SampleFormat] = &[tags::SampleFormat::Uint];
-
-            fn horizontal_predict(_: &[u16], _: &mut Vec<u16>) {
-                unreachable!()
-            }
-        }
-
-        // 100 to 139 from west to east, and nodata in the north
-        let rasters = [DegreeRaster::new::<WhiteIsZero16, _>(
-            "white_is_zero",
-            false,
-            (10.0, 50.0),
-            (40, 40),
-            None,
-            |x, y| [if y < 10 { 0 } else { 100 + x as u16 }],
-        )];
-        for range in [None, Some("100,139")] {
-            check_converted_tile(&rasters, Some("0"), range, |x, y| {
-                (y >= 10).then_some(255 - (f64::from(x) / 39.0 * 255.0).round() as u8)
             })
             .unwrap();
         }

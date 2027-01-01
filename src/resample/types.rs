@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::str::FromStr;
 
 use super::Crs;
 
@@ -227,38 +226,17 @@ impl GeoTransform {
     }
 }
 
-/// A nodata value as it is written in a tag or on the command line.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct NoDataValue {
-    pub(crate) float: f64,
-    /// `None` if it is not an integer. `float` is not exact for large 64-bit integers.
-    pub(crate) integer: Option<i128>,
-}
-
-impl From<f64> for NoDataValue {
-    fn from(float: f64) -> Self {
-        Self {
-            float,
-            integer: (float.fract() == 0.0).then_some(float as i128),
-        }
-    }
-}
-
-impl FromStr for NoDataValue {
-    type Err = std::num::ParseFloatError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let value = Self::from(s.parse::<f64>()?);
-        Ok(Self {
-            integer: s.parse().ok().or(value.integer),
-            ..value
-        })
-    }
-}
-
 /// Values of a nodata pixel in RGB, as they are in the input file. Gray is R = G = B.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct NoDataSpec(pub(crate) [NoDataValue; 3]);
+pub(crate) struct NoDataSpec(pub(crate) [f64; 3]);
+
+impl PartialEq for NoDataSpec {
+    /// Unlike for floats, NaN is equal to NaN.
+    fn eq(&self, other: &Self) -> bool {
+        let is_same = |(a, b): (&f64, &f64)| a == b || (a.is_nan() && b.is_nan());
+        self.0.iter().zip(&other.0).all(is_same)
+    }
+}
 
 pub(crate) struct Georef {
     pub(crate) source_crs: Crs,
