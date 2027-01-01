@@ -435,6 +435,31 @@ mod tests {
         }
     }
 
+    /// Bonaire has almost the same coordinates as WGS 84, but on a different
+    /// ellipsoid. Expected values are from PROJ 9.8.1.
+    #[test]
+    fn bonaire_matches_proj() {
+        let cases = [
+            ("EPSG:10758", -68.3, 12.16, -7603121.258413, 1363922.595709),
+            (
+                "EPSG:10759",
+                17964.0,
+                19139.0,
+                -7603120.855649,
+                1363922.505485,
+            ),
+        ];
+        for (def, x, y, merc_x, merc_y) in cases {
+            let crs = Crs::parse(def).unwrap();
+            let (mx, my) = crs.to_web_mercator(x, y).unwrap();
+            // Not exact because +towgs84 approximates the rotation, which is large
+            assert!(
+                (mx - merc_x).hypot(my - merc_y) < 0.1,
+                "{def}: got ({mx}, {my})"
+            );
+        }
+    }
+
     #[test]
     fn antimeridian_and_poles_do_not_wrap_or_fail() {
         for def in [
@@ -550,6 +575,7 @@ mod tests {
     fn notes_only_approximate_shifts() {
         let note = |def| Crs::parse(def).unwrap().approximate_shift_note();
         assert!(note("EPSG:30169").unwrap().contains("Tokyo"));
+        assert!(note("EPSG:10758").unwrap().contains("Bonaire"));
         assert!(note("EPSG:6677").is_none());
         assert!(note("+proj=longlat +ellps=bessel +towgs84=-146,507,680").is_none());
     }

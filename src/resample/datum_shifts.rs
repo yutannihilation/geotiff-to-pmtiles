@@ -21,6 +21,13 @@ pub(super) const DATUM_SHIFTS: &[DatumShift] = &[
         towgs84: "0,0,0",
         accuracy: 1.0,
     },
+    // Bonaire (EPSG:10769; the signs of the rotations are flipped because it is a
+    // coordinate frame rotation)
+    DatumShift {
+        datum: 1396,
+        towgs84: "-366.1939,-115.0688,-776.7039,-20.96308,-16.462749,14.276379,-12.809",
+        accuracy: 1.0,
+    },
     // Greek Geodetic Reference System 1987 (EPSG:1272)
     DatumShift {
         datum: 6121,
