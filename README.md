@@ -119,3 +119,9 @@ Generate benchmark GeoTIFF/world-file fixtures with:
 ```sh
 cargo run --manifest-path tools/generate-bench-data/Cargo.toml
 ```
+
+Compare the output with that of GDAL's PMTiles driver (GDAL 3.14 or later) with the following command. It requires Docker.
+
+```sh
+cargo test --test gdal -- --ignored
+```

@@ -14,6 +14,7 @@ cargo build                        # Debug build
 cargo build --release              # Optimized release build (thin LTO)
 cargo test                         # Run all tests
 cargo test <test_name>             # Run a single test by name
+cargo test --test gdal -- --ignored  # Compare with GDAL's PMTiles driver (needs Docker)
 cargo fmt                          # Format code
 cargo clippy -- -D warnings        # Lint (warnings are errors)
 ```
