@@ -547,12 +547,29 @@ pub fn convert(
         TileFormat::Avif => Some(crate::resample::make_avif_encoder(avif_speed, avif_quality)),
         _ => None,
     };
+    let encode_tile = |rgba: &[u8]| match tile_format {
+        TileFormat::Avif => crate::resample::encode_avif(
+            avif_encoder.as_ref().expect("avif_encoder must be set"),
+            rgba,
+        ),
+        TileFormat::Png => {
+            let compression = match png_compression {
+                PngCompression::Fast => png::Compression::Fast,
+                PngCompression::Balanced => png::Compression::Balanced,
+                PngCompression::High => png::Compression::High,
+            };
+            crate::resample::encode_png(rgba, compression)
+        }
+        TileFormat::WebpLossless => crate::resample::encode_webp(rgba, None),
+        TileFormat::WebpLossy => crate::resample::encode_webp(rgba, Some(webp_quality)),
+    };
     let (encoded_tx, encoded_rx) = mpsc::channel::<(usize, Result<Option<Vec<u8>>, String>)>();
     let mut next_to_write = 0usize;
     let mut ready_by_write_idx = vec![None::<Option<Vec<u8>>>; total_tiles];
     let mut render_error: Option<String> = None;
     let mut reported_bucket = 0usize;
     let mut chunk_map = ChunkMap::default();
+    let samplers = make_samplers(&source_specs);
 
     for batch in render_jobs.chunks(BATCH_SIZE) {
         // Phase 1: Compute chunk requirements for all tiles in this batch (rayon).
@@ -586,43 +603,16 @@ pub fn convert(
         batch_selections
             .par_iter()
             .map_init(
-                || {
-                    (
-                        make_samplers(&source_specs),
-                        Vec::with_capacity(TILE_SIZE * TILE_SIZE * 4),
-                    )
-                },
-                |(sources, rgba_buf), (job, selected)| {
-                    let result = render_tile_chunked(
-                        sources, selected, resampling, nodata, &chunk_map, rgba_buf,
-                    )
-                    .and_then(|()| {
-                        if rgba_buf.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
-                            return Ok(None);
-                        }
-                        let encoded = match tile_format {
-                            TileFormat::Avif => crate::resample::encode_avif(
-                                avif_encoder.as_ref().expect("avif_encoder must be set"),
-                                rgba_buf,
-                            )?,
-                            TileFormat::Png => {
-                                let compression = match png_compression {
-                                    PngCompression::Fast => png::Compression::Fast,
-                                    PngCompression::Balanced => png::Compression::Balanced,
-                                    PngCompression::High => png::Compression::High,
-                                };
-                                crate::resample::encode_png(rgba_buf, compression)?
-                            }
-                            TileFormat::WebpLossless => {
-                                crate::resample::encode_webp(rgba_buf, None)?
-                            }
-                            TileFormat::WebpLossy => {
-                                crate::resample::encode_webp(rgba_buf, Some(webp_quality))?
-                            }
-                        };
-                        Ok(Some(encoded))
-                    })
-                    .map_err(|e| e.to_string());
+                || Vec::with_capacity(TILE_SIZE * TILE_SIZE * 4),
+                |rgba_buf, (job, selected)| {
+                    render_tile_chunked(
+                        &samplers, selected, resampling, nodata, &chunk_map, rgba_buf,
+                    );
+                    let result = if rgba_buf.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+                        Ok(None)
+                    } else {
+                        encode_tile(rgba_buf).map(Some).map_err(|e| e.to_string())
+                    };
 
                     let _ = tx.send((job.write_idx, result));
                 },
@@ -927,14 +917,13 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         let mut out = Vec::new();
         render_tile_chunked(
-            &mut make_samplers(&[spec]),
+            &make_samplers(&[spec]),
             &selected,
             resampling,
             None,
             &chunk_map,
             &mut out,
-        )
-        .unwrap();
+        );
         out
     }
 
@@ -1232,8 +1221,9 @@ mod tests {
         });
         let needed = HashSet::from([key(1), key(2)]);
 
-        let previous = ChunkMap::from_iter(previous);
-        let chunks = read_chunks(&needed, previous, &decoders).unwrap();
+        let mut chunk_map = ChunkMap::default();
+        chunk_map.extend(previous);
+        let chunks = read_chunks(&needed, chunk_map, &decoders).unwrap();
         let data = |chunk_idx| chunks.get(&key(chunk_idx)).map(|chunk| &chunk.data[..]);
         assert_eq!(data(0), None);
         assert_eq!(data(1), Some(&[200; 3][..]));
@@ -1362,17 +1352,9 @@ mod tests {
                 chunks = all_chunk_keys(&layouts[0]).collect();
             }
             let chunk_map = read_chunks(&chunks, ChunkMap::default(), &decoders).unwrap();
-            let mut samplers = make_samplers(&specs);
+            let samplers = make_samplers(&specs);
             let mut out = Vec::new();
-            render_tile_chunked(
-                &mut samplers,
-                &selected,
-                resampling,
-                None,
-                &chunk_map,
-                &mut out,
-            )
-            .unwrap();
+            render_tile_chunked(&samplers, &selected, resampling, None, &chunk_map, &mut out);
             out
         }
     }

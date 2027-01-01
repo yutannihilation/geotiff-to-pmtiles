@@ -6,6 +6,17 @@ pub(crate) struct ChunkData {
     pub(crate) data: Vec<u8>,
 }
 
+impl ChunkData {
+    /// Samples of `len` pixels of row `y` from `x`, or fewer if the data ends before. It is
+    /// shorter than the chunk if a sample is less than a byte.
+    #[inline(always)]
+    pub(crate) fn row(&self, x: usize, y: usize, len: usize) -> &[u8] {
+        let start = (y * self.width + x) * self.stride;
+        let end = (start + len * self.stride).min(self.data.len());
+        self.data.get(start..end).unwrap_or_default()
+    }
+}
+
 /// Identifies a specific chunk within a specific source file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ChunkKey {
@@ -31,12 +42,16 @@ impl ChunkMap {
     /// Drop the chunks for which `keep` returns false.
     pub(crate) fn retain(&mut self, keep: impl Fn(&ChunkKey) -> bool) {
         for (source_idx, chunks) in self.sources.iter_mut().enumerate() {
-            for (chunk_idx, chunk) in (0..).zip(chunks) {
+            for (chunk_idx, chunk) in (0..).zip(chunks.iter_mut()) {
                 let key = ChunkKey {
                     source_idx,
                     chunk_idx,
                 };
                 chunk.take_if(|_| !keep(&key));
+            }
+            // Free the table of a source that is no longer needed.
+            if chunks.iter().all(Option::is_none) {
+                *chunks = Vec::new();
             }
         }
     }
@@ -50,14 +65,6 @@ impl Extend<(ChunkKey, ChunkData)> for ChunkMap {
                 key.chunk_idx as usize,
             ) = Some(chunk);
         }
-    }
-}
-
-impl FromIterator<(ChunkKey, ChunkData)> for ChunkMap {
-    fn from_iter<T: IntoIterator<Item = (ChunkKey, ChunkData)>>(chunks: T) -> Self {
-        let mut map = Self::default();
-        map.extend(chunks);
-        map
     }
 }
 
@@ -86,7 +93,8 @@ mod tests {
         };
         let value = |map: &ChunkMap, key| map.get(&key).map(|chunk| chunk.data[0]);
 
-        let mut map = ChunkMap::from_iter([(key(2, 5), chunk(25)), (key(0, 1), chunk(1))]);
+        let mut map = ChunkMap::default();
+        map.extend([(key(2, 5), chunk(25)), (key(0, 1), chunk(1))]);
         map.extend([(key(2, 0), chunk(20))]);
         assert_eq!(value(&map, key(2, 5)), Some(25));
         assert_eq!(value(&map, key(2, 0)), Some(20));
@@ -99,5 +107,9 @@ mod tests {
         assert_eq!(value(&map, key(2, 5)), Some(25));
         assert_eq!(value(&map, key(2, 0)), None);
         assert_eq!(value(&map, key(0, 1)), None);
+        assert_eq!(map.sources[0].capacity(), 0);
+
+        map.extend([(key(0, 1), chunk(2))]);
+        assert_eq!(value(&map, key(0, 1)), Some(2));
     }
 }
