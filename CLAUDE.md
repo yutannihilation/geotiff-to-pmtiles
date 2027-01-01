@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Rust CLI tool that converts GeoTIFF files to PMTiles with AVIF or PNG image tiles. Single statically linked binary, supports multiple inputs without pre-merge, outputs 512×512 tiles.
+Rust CLI tool that converts GeoTIFF files to PMTiles with AVIF, PNG, or WebP image tiles. Single statically linked binary, supports multiple inputs without pre-merge, outputs 512×512 tiles.
 
 ## Build & Development Commands
 
@@ -32,14 +32,14 @@ Run `cargo fmt`, `cargo clippy -- -D warnings`, and `cargo test` before opening 
 3. Reproject source edges to Web Mercator (EPSG:3857) (`src/resample/crs.rs`)
 4. Compute tile coverage and zoom levels (`src/resample/types.rs`)
 5. Parallel tile rendering with rayon (`src/convert/mod.rs`)
-6. Encode tiles to AVIF or PNG (`src/resample/render.rs`) → write PMTiles
+6. Encode tiles to AVIF, PNG, or WebP (`src/resample/render.rs`) → write PMTiles
 
 **Key modules:**
 
-- `src/convert/mod.rs` — Core conversion orchestrator. Schedules tile jobs in Morton-curve order for cache locality, renders in parallel with per-worker state, writes in tile_id order for PMTiles clustering.
+- `src/convert/mod.rs` — Core conversion orchestrator. Schedules tile jobs in Morton-curve order so that consecutive batches share chunks, decodes and renders each batch in parallel, writes in tile_id order for PMTiles clustering.
 - `src/convert/cache.rs` — `ChunkMap`: decoded TIFF chunks of the current batch of tiles, by source and chunk index.
 - `src/convert/decoders.rs` — `DecoderPool`: opens decoders of the source files on demand and keeps a limited number of them open for reuse.
-- `src/convert/source.rs` — `ChunkedTiffSampler`: lazy on-demand TIFF chunk decoding with spatial prefetching. Falls back to full raster loading for complex layouts.
+- `src/convert/source.rs` — `ChunkLayout` and `ChunkedTiffSampler`: map source pixels to TIFF chunks. `SourceSampler` reads pixels from the decoded chunks in `ChunkMap`. Also checks and converts YCbCr.
 - `src/convert/samples.rs` — Conversion of decoded samples to 8 bits: chooses one `ValueRange` (`--range` or a min/max scan) and one nodata value for all chunks of all sources, matches nodata on the original values, detects alpha. u8 samples are used as they are.
 - `src/convert/render.rs` — Tile pixel rendering with nearest/bilinear/average sampling across multiple sources. Uses per-row affine stepping.
 - `src/resample/types.rs` — Core data types: `GeoTransform` (tiepoint or affine), `Georef`, `SourceMetadata`, `NoDataSpec`, tile math functions.
@@ -48,7 +48,7 @@ Run `cargo fmt`, `cargo clippy -- -D warnings`, and `cargo test` before opening 
 
 **Parallelism pattern:** Tiles are processed in batches on the rayon thread pool: first decode all chunks the batch needs (reusing those left from the previous batch), then render and encode the tiles. Render order uses Morton curve for spatial locality; write order uses ascending tile_id.
 
-**Dual sampling paths:** Chunked TIFF (efficient, on-demand) vs. full raster (fallback for unsupported layouts).
+**Unsupported layouts:** There is no fallback that loads a full raster. `open_sources()` rejects unsupported TIFFs (e.g. planar) before the output file is created.
 
 ## Conventions
 
