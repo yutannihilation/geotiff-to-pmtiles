@@ -44,29 +44,6 @@ impl ChunkLayout {
             chunk_count,
         })
     }
-
-    /// Returns the actual pixel dimensions `(width, height)` of the chunk at index `idx`.
-    ///
-    /// Interior chunks have the full nominal size. Edge chunks on the right column
-    /// or bottom row may be smaller if the image dimensions are not an exact multiple.
-    pub(crate) fn chunk_data_dimensions(&self, idx: u32) -> (u32, u32) {
-        let col = idx % self.chunks_across;
-        let row = idx / self.chunks_across;
-
-        let w = if (col + 1) * self.chunk_width > self.image_width {
-            self.image_width - col * self.chunk_width
-        } else {
-            self.chunk_width
-        };
-
-        let h = if (row + 1) * self.chunk_height > self.image_height {
-            self.image_height - row * self.chunk_height
-        } else {
-            self.chunk_height
-        };
-
-        (w, h)
-    }
 }
 
 /// Convert a `tiff::decoder::DecodingResult` to `Vec<u8>`.

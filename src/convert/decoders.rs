@@ -30,23 +30,23 @@ impl DecoderPool {
         }
     }
 
-    pub(super) fn path(&self, source_idx: usize) -> &Path {
-        &self.paths[source_idx]
-    }
-
     /// Call `f` with a decoder of a source. Nobody else uses the decoder in the meantime.
+    ///
+    /// Errors are prefixed with the path of the source, so `f` doesn't need to do it.
     pub(super) fn with_decoder<T>(
         &self,
         source_idx: usize,
         f: impl FnOnce(&mut SourceDecoder) -> Result<T, Box<dyn std::error::Error>>,
     ) -> Result<T, Box<dyn std::error::Error>> {
-        let mut decoder = match self.take_idle(source_idx) {
-            Some(decoder) => decoder,
-            None => open(self.path(source_idx))
-                .map_err(|e| format!("{}: {e}", self.path(source_idx).display()))?,
+        let path = &self.paths[source_idx];
+        let decoder = match self.take_idle(source_idx) {
+            Some(decoder) => Ok(decoder),
+            None => open(path),
         };
-        // After an error, the decoder is closed because its state is unknown.
-        let result = f(&mut decoder)?;
+        let (result, decoder) = decoder
+            .and_then(|mut decoder| Ok((f(&mut decoder)?, decoder)))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        // After an error, the decoder is closed instead because its state is unknown.
         self.put_idle(source_idx, decoder);
         Ok(result)
     }
@@ -116,7 +116,8 @@ mod tests {
     fn closes_the_decoder_after_an_error() {
         let pool = pool(1, 2);
         let result: Result<(), _> = pool.with_decoder(0, |_| Err("broken".into()));
-        assert_eq!(result.unwrap_err().to_string(), "broken");
+        let expected = format!("{}: broken", pool.paths[0].display());
+        assert_eq!(result.unwrap_err().to_string(), expected);
         assert!(idle_sources(&pool).is_empty());
     }
 }
