@@ -84,6 +84,29 @@ impl Bounds {
     }
 }
 
+/// West and east end of the smallest arc around the world that contains all `bounds`,
+/// which are in Web Mercator and inside of the world. The east end is beyond the
+/// antimeridian if the arc crosses it.
+pub(crate) fn smallest_arc(bounds: impl IntoIterator<Item = Bounds>) -> (f64, f64) {
+    let mut ranges: Vec<_> = bounds.into_iter().map(|b| (b.min_x, b.max_x)).collect();
+    ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let west = ranges.iter().map(|r| r.0).fold(f64::INFINITY, f64::min);
+    let east = ranges.iter().map(|r| r.1).fold(f64::NEG_INFINITY, f64::max);
+
+    // The arc is what the largest gap leaves. Start with the gap at the antimeridian.
+    let mut arc = (west, east);
+    let mut reached = west;
+    for (min_x, max_x) in ranges {
+        let other = (min_x, reached + WORLD_WIDTH);
+        // A metre is less than any gap that matters, but more than rounding errors
+        if other.1 - other.0 < arc.1 - arc.0 - 1.0 {
+            arc = other;
+        }
+        reached = reached.max(max_x);
+    }
+    arc
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum GeoTransform {
     TiePointAndPixelScale {
@@ -522,6 +545,30 @@ mod tests {
 
     fn assert_close(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-9, "{a} != {b}");
+    }
+
+    #[test]
+    fn smallest_arc_crosses_the_antimeridian_if_shorter() {
+        let arc = |ranges: &[(f64, f64)]| {
+            let x = |lon: f64| lon / 360.0 * WORLD_WIDTH;
+            let bounds = ranges.iter().map(|(west, east)| Bounds {
+                min_x: x(*west),
+                max_x: x(*east),
+                ..Bounds::EMPTY
+            });
+            let (west, east) = smallest_arc(bounds);
+            let deg = |x: f64| (x / WORLD_WIDTH * 360.0 * 1e6).round() / 1e6;
+            (deg(west), deg(east))
+        };
+        assert_eq!(arc(&[(10.0, 20.0)]), (10.0, 20.0));
+        assert_eq!(arc(&[(0.0, 10.0), (-10.0, 0.0)]), (-10.0, 10.0));
+        assert_eq!(arc(&[(170.0, 180.0), (-180.0, -170.0)]), (170.0, 190.0));
+        assert_eq!(arc(&[(-170.0, -160.0), (150.0, 160.0)]), (150.0, 200.0));
+        // The second range is inside of the first.
+        assert_eq!(arc(&[(-90.0, 90.0), (-80.0, -70.0)]), (-90.0, 90.0));
+        // The whole world, also with a rounding error at the seam
+        assert_eq!(arc(&[(-180.0, 180.0)]), (-180.0, 180.0));
+        assert_eq!(arc(&[(1e-9, 180.0), (-180.0, 0.0)]), (-180.0, 180.0));
     }
 
     #[test]

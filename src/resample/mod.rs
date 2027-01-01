@@ -24,5 +24,5 @@ pub(crate) use nodata::parse_nodata;
 pub(crate) use render::{encode_avif, encode_png, encode_webp, make_avif_encoder};
 pub(crate) use types::{
     Bounds, GeoTransform, Georef, NoDataSpec, Pt, SourceMetadata, TileBounds, TileMapping,
-    WORLD_WIDTH, tile_bounds_webmerc, webmerc_to_tile, zoom_for_tile_size,
+    WORLD_WIDTH, smallest_arc, tile_bounds_webmerc, webmerc_to_tile, zoom_for_tile_size,
 };

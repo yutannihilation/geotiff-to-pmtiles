@@ -32,8 +32,9 @@ CRS is read from `GeoKeyDirectoryTag`; when missing, `--src-crs` is required.
   To render a tile, its bounds are moved back. A tile that needs several parts (e.g. the one
   with the seam of a 0° to 360° raster) gets a mapping for each, as if they were different sources.
 - An excess of half a pixel or less is not a part of its own.
-- The base zoom is chosen from the extent before the split, so a small raster across the
-  antimeridian doesn't start at z0.
+- The base zoom and the center are chosen from the smallest arc around the world that contains
+  all parts, so data across the antimeridian doesn't start at z0, whether it is in one file or
+  in several ones, and however their longitudes are written.
 - The bounds in the PMTiles header can't cross the antimeridian. They are -180° to 180° if a
   source does.
 
