@@ -111,6 +111,7 @@ A band that is tagged as alpha (`ExtraSamples`) is scaled separately: the maximu
   - Otherwise, reproject the file first, e.g. with `gdal raster reproject -d EPSG:3857` (with PROJ 9.8 or later, or with an older one if the file was made with it).
 - Miller Cylindrical on an ellipsoid (`+proj=mill` in a PROJ string) is not supported either. Use `--src-crs "+proj=mill +R_A +datum=WGS84"` for ESRI:54003.
 - `--nodata` supports values like `0`, `-9999`, `nan` or `255,255,255` and maps nodata output to alpha `0`. It is compared with the original values in the input files, before they are scaled to 8 bits. If omitted, the `GDAL_NODATA` tag of the files is used. NaN is always nodata. Since JPEG is lossy, pixels near the nodata area of JPEG-compressed files may not match the value exactly, which can leave specks along the edges.
+- Low zoom levels need the whole input, decoded, in memory at once. This includes the default minimum zoom level, at which the input fits in a few tiles. If the input is larger than the memory, specify `--min-zoom` about 3 levels below the native resolution of the input, together with `--max-zoom`.
 - Resampling methods:
   - `nearest`: chooses nearest valid sample.
   - `bilinear`: weighted interpolation that ignores invalid/nodata neighbors.
