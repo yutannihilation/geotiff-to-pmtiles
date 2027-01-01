@@ -143,7 +143,7 @@ impl Crs {
             .into());
         }
         // The edges of these projections are ±180°. Do not wrap coordinates beyond them.
-        if matches!(proj.projname(), "merc" | "webmerc" | "eqc" | "cea")
+        if matches!(proj.projname(), "merc" | "webmerc" | "eqc" | "cea" | "mill")
             && proj.longitude_of_origin() == 0.0
             && proj.from_greenwich() == 0.0
         {
@@ -561,6 +561,11 @@ mod tests {
                 Some(EDGE / 2.0 + 50_000.0),
             ),
             ("EPSG:6933", 17_367_530.445, None),
+            (
+                "+proj=mill +R_A +datum=WGS84",
+                20_015_109.356,
+                Some(14_691_480.8 + 50_000.0),
+            ),
         ] {
             let crs = Crs::parse(def).unwrap();
             for sign in [1.0, -1.0] {
