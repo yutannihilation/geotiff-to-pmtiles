@@ -142,6 +142,29 @@ pub(crate) struct Georef {
     pub(crate) raster_offset: f64,
 }
 
+#[cfg(test)]
+impl Georef {
+    /// Raster whose upper-left corner is at `upper_left`.
+    pub(crate) fn north_up(
+        crs: &str,
+        upper_left: (f64, f64),
+        (scale_x, scale_y): (f64, f64),
+    ) -> Self {
+        Self {
+            source_crs: Crs::parse(crs).unwrap(),
+            forward: GeoTransform::TiePointAndPixelScale {
+                raster_x: 0.0,
+                raster_y: 0.0,
+                model_x: upper_left.0,
+                model_y: upper_left.1,
+                scale_x,
+                scale_y,
+            },
+            raster_offset: 0.0,
+        }
+    }
+}
+
 pub(crate) struct SourceMetadata {
     pub(crate) path: PathBuf,
     pub(crate) width: usize,
@@ -152,11 +175,9 @@ pub(crate) struct SourceMetadata {
 
 pub(crate) fn zoom_for_tile_size(required_size: f64) -> u8 {
     const MAX_ZOOM: u8 = 24;
-    let world_size = 2.0 * ORIGIN_SHIFT;
-
     // Search from fine -> coarse and return first zoom whose tile edge can cover required size.
     for z in (0..=MAX_ZOOM).rev() {
-        let tile_size = world_size / (1_u32 << z) as f64;
+        let tile_size = WORLD_WIDTH / (1_u32 << z) as f64;
         if tile_size >= required_size {
             return z;
         }
@@ -169,8 +190,8 @@ pub(crate) fn webmerc_to_tile(x: f64, y: f64, z: u8) -> (u32, u32) {
     let n = (1_u32 << z) as f64;
 
     // Clamp to avoid mapping exact world boundary to out-of-range tile index (n).
-    let x_norm = ((x + ORIGIN_SHIFT) / (2.0 * ORIGIN_SHIFT)).clamp(0.0, 1.0 - f64::EPSILON);
-    let y_norm = ((ORIGIN_SHIFT - y) / (2.0 * ORIGIN_SHIFT)).clamp(0.0, 1.0 - f64::EPSILON);
+    let x_norm = ((x + ORIGIN_SHIFT) / WORLD_WIDTH).clamp(0.0, 1.0 - f64::EPSILON);
+    let y_norm = ((ORIGIN_SHIFT - y) / WORLD_WIDTH).clamp(0.0, 1.0 - f64::EPSILON);
 
     let xtile = (x_norm * n).floor() as u32;
     let ytile = (y_norm * n).floor() as u32;
@@ -460,7 +481,7 @@ impl TileBounds {
 
 pub(crate) fn tile_bounds_webmerc(z: u8, x: u32, y: u32) -> TileBounds {
     let n = (1_u32 << z) as f64;
-    let tile_size = (2.0 * ORIGIN_SHIFT) / n;
+    let tile_size = WORLD_WIDTH / n;
 
     let min_x = -ORIGIN_SHIFT + x as f64 * tile_size;
     let max_x = min_x + tile_size;

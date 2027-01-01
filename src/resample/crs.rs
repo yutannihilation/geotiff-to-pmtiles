@@ -11,7 +11,7 @@ use super::datum_shifts::{DATUM_SHIFTS, DatumShift};
 use super::wgs84_datums::WGS84_EQUIVALENT_DATUMS;
 
 /// Radius of the Web Mercator sphere in metres.
-const EARTH_RADIUS: f64 = 6378137.0;
+pub(crate) const EARTH_RADIUS: f64 = 6378137.0;
 
 /// The same as [`WGS84`], for CRSs with `+nadgrids=@null` (e.g. EPSG:3857). proj4rs
 /// skips the datum step only if both sides are written in the same way, and that

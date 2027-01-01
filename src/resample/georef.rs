@@ -2,8 +2,8 @@ use tiff::decoder::Decoder;
 use tiff::tags::Tag;
 
 use super::{
-    Crs, GeoTransform, Georef, ORIGIN_SHIFT, Pt, TILE_SIZE, TileBounds, TileMapping, WORLD_WIDTH,
-    lerp, nearest_x,
+    Crs, EARTH_RADIUS, GeoTransform, Georef, ORIGIN_SHIFT, Pt, TILE_SIZE, TileBounds, TileMapping,
+    WORLD_WIDTH, lerp, nearest_x,
 };
 
 // Well-known TIFF/GeoTIFF tag IDs not defined in the `tiff` crate.
@@ -19,7 +19,7 @@ const EDGE_STEPS: usize = 64;
 
 /// `y` in Web Mercator that is a few centimetres from the pole. The longitude has no
 /// meaning there.
-const NEAR_POLE_Y: f64 = 20.0 * 6378137.0;
+const NEAR_POLE_Y: f64 = 20.0 * EARTH_RADIUS;
 
 /// Bounds `(min_x, min_y, max_x, max_y)` of a raster in Web Mercator. `x` can be outside
 /// of the world, e.g. if the longitudes of the raster are from 170° to 190°.
@@ -76,13 +76,14 @@ pub(crate) fn source_bounds_merc(
 
     let (first, last) = first_and_last_x.ok_or("raster is at a pole")?;
     // Around a pole, the longitude doesn't come back to where it started.
-    let is_closed = (nearest_x(first, last) - first).abs() < ORIGIN_SHIFT;
+    let is_closed = (last - first).abs() < ORIGIN_SHIFT;
     let mut all_longitudes = !is_closed || max_x - min_x >= WORLD_WIDTH;
     for pole_y in [-f64::MAX, f64::MAX] {
         if contains_pole(georef, pole_y, corners[0], corners[2])? {
             all_longitudes = true;
-            min_y = min_y.min(pole_y.clamp(-ORIGIN_SHIFT, ORIGIN_SHIFT));
-            max_y = max_y.max(pole_y.clamp(-ORIGIN_SHIFT, ORIGIN_SHIFT));
+            let edge_y = ORIGIN_SHIFT.copysign(pole_y);
+            min_y = min_y.min(edge_y);
+            max_y = max_y.max(edge_y);
         }
     }
     if all_longitudes {
@@ -523,18 +524,9 @@ mod tests {
     /// Raster of 200x200 px whose upper-left and lower-right corners are at the given
     /// coordinates, in km for a projected CRS.
     fn georef_km(crs: &str, (left, top): (f64, f64), (right, bottom): (f64, f64)) -> Georef {
-        Georef {
-            source_crs: Crs::parse(crs).unwrap(),
-            forward: GeoTransform::TiePointAndPixelScale {
-                raster_x: 0.0,
-                raster_y: 0.0,
-                model_x: left * 1000.0,
-                model_y: top * 1000.0,
-                scale_x: (right - left) * 5.0,
-                scale_y: (top - bottom) * 5.0,
-            },
-            raster_offset: 0.0,
-        }
+        // 1000 m per km, 200 px
+        let scale = ((right - left) * 5.0, (top - bottom) * 5.0);
+        Georef::north_up(crs, (left * 1000.0, top * 1000.0), scale)
     }
 
     /// [`source_bounds_merc`] in degrees: west, south, east, north.
@@ -548,7 +540,7 @@ mod tests {
     #[test]
     fn bounds_are_continuous_across_the_antimeridian() {
         // x of a longitude in EPSG:3832 (Mercator, 150°E)
-        let x = |lon: f64| (lon - 150.0).to_radians() * 6378.137;
+        let x = |lon: f64| (lon - 150.0).to_radians() * EARTH_RADIUS / 1000.0;
         let pdc = |west, east| georef_km("EPSG:3832", (x(west), 2000.0), (x(east), -2000.0));
         for (name, georef, west, east) in [
             ("3832", pdc(170.0, 190.0), 170.0, 190.0),

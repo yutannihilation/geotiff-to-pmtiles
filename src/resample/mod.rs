@@ -14,7 +14,7 @@ pub(crate) const DEFAULT_WEBP_QUALITY: u8 = 75;
 /// Tolerated tile → source reprojection interpolation error, in output pixels.
 pub(crate) const MAX_REPROJECTION_ERROR_PX: f64 = 0.125;
 
-pub(crate) use crs::{Crs, web_mercator_to_lonlat};
+pub(crate) use crs::{Crs, EARTH_RADIUS, web_mercator_to_lonlat};
 pub(crate) use georef::{
     TAG_PLANAR_CONFIGURATION, read_source_metadata, source_bounds_merc,
     tile_mapping_in_georef_raster,

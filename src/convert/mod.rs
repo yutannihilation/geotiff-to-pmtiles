@@ -69,13 +69,16 @@ impl SourceSpec {
 ///
 /// Longitudes of a source can be outside of ±180° (e.g. 0° to 360°), while tiles are
 /// always inside. A tile at -170° is rendered from the pixels at 190° by moving it
-/// by `x_shift`.
+/// by `tile_shift`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SourcePart {
     source_idx: usize,
-    /// From the world of the tiles to the coordinates of the source: a multiple of
+    /// From the world of the tiles to the continuous bounds of the source: a multiple of
     /// [`WORLD_WIDTH`].
     x_shift: f64,
+    /// How far to move a tile to map it to the source: `x_shift`, or 0 if longitudes that
+    /// differ by 360° have the same coordinates in the CRS of the source.
+    tile_shift: f64,
     // Bounds in the world of the tiles, in Web Mercator metres
     min_x: f64,
     min_y: f64,
@@ -109,6 +112,7 @@ impl SourcePart {
                 Self {
                     source_idx,
                     x_shift,
+                    tile_shift: x_shift,
                     min_x: (min_x - x_shift).max(-ORIGIN_SHIFT),
                     min_y,
                     max_x: (max_x - x_shift).min(ORIGIN_SHIFT),
@@ -204,21 +208,18 @@ fn compute_chunk_requirements(
     let bounds = tile_bounds_webmerc(z, x, y);
     let mut needed_chunks = HashSet::new();
     let mut selected_sources = Vec::new();
-    let mut previous = None;
 
-    for part in source_parts.iter().filter(|part| part.reaches(&bounds)) {
-        let source_idx = part.source_idx;
+    // Parts with the same shift share a mapping. They are next to each other.
+    let mut reached: Vec<_> = source_parts
+        .iter()
+        .filter(|part| part.reaches(&bounds))
+        .map(|part| (part.source_idx, part.tile_shift))
+        .collect();
+    reached.dedup();
+
+    for (source_idx, tile_shift) in reached {
         let spec = &source_specs[source_idx];
-        let x_shift = if spec.georef.source_crs.wraps_longitudes() {
-            0.0
-        } else {
-            part.x_shift
-        };
-        // The parts of a source are next to each other.
-        if previous.replace((source_idx, x_shift)) == Some((source_idx, x_shift)) {
-            continue;
-        }
-        let bounds = bounds.shifted_x(x_shift);
+        let bounds = bounds.shifted_x(tile_shift);
         let mapping =
             match tile_mapping_in_georef_raster(&spec.georef, &bounds, MAX_REPROJECTION_ERROR_PX) {
                 Ok(m) => m,
@@ -352,7 +353,11 @@ fn source_parts(sources: &[SourceSpec]) -> Result<Vec<SourcePart>, Box<dyn std::
     let mut parts = Vec::with_capacity(sources.len());
     for (source_idx, source) in sources.iter().enumerate() {
         let bounds = source_bounds_merc(&source.georef, source.width, source.height)?;
-        parts.extend(SourcePart::split(source_idx, bounds, source.width));
+        let mut split = SourcePart::split(source_idx, bounds, source.width);
+        if source.georef.source_crs.wraps_longitudes() {
+            split.iter_mut().for_each(|part| part.tile_shift = 0.0);
+        }
+        parts.extend(split);
     }
     Ok(parts)
 }
@@ -774,14 +779,16 @@ fn open_sources(paths: &[PathBuf]) -> Result<SourceDecoders, Box<dyn std::error:
 mod tests {
     use super::source::TAG_YCBCR_COEFFICIENTS;
     use super::*;
-    use crate::resample::{Crs, GeoTransform, Pt};
+    use crate::resample::Pt;
     use tiff::encoder::{Rational, TiffEncoder, colortype};
     use tiff::tags::Tag;
 
+    /// 1° of longitude in Web Mercator metres.
+    const DEGREE: f64 = ORIGIN_SHIFT / 180.0;
+
     /// Bounds in Web Mercator between two longitudes.
     fn lon_bounds(west: f64, east: f64) -> (f64, f64, f64, f64) {
-        let x = |lon: f64| lon / 180.0 * ORIGIN_SHIFT;
-        (x(west), -1.0, x(east), 1.0)
+        (west * DEGREE, -1.0, east * DEGREE, 1.0)
     }
 
     /// Parts of a raster as `(offset, west, east)` in degrees.
@@ -917,18 +924,7 @@ mod tests {
                 })
             })
             .collect();
-        let georef = Georef {
-            source_crs: Crs::parse("EPSG:4326").unwrap(),
-            forward: GeoTransform::TiePointAndPixelScale {
-                raster_x: 0.0,
-                raster_y: 0.0,
-                model_x: west as f64,
-                model_y: 85.0,
-                scale_x: 10.0,
-                scale_y: 10.0,
-            },
-            raster_offset: 0.0,
-        };
+        let georef = Georef::north_up("EPSG:4326", (west as f64, 85.0), (10.0, 10.0));
         render_raster(
             &format!("global_{west}"),
             georef,
@@ -991,23 +987,16 @@ mod tests {
     /// Render tiles from a raster of 100x100 pixels in a projected CRS, and check the color
     /// at each output pixel that is well inside of the raster or outside of it.
     fn check_projected_raster(crs: &str, upper_left: Pt, scale: f64, tiles: &[(u8, u32, u32)]) {
-        let georef = || Georef {
-            source_crs: Crs::parse(crs).unwrap(),
-            forward: GeoTransform::TiePointAndPixelScale {
-                raster_x: 0.0,
-                raster_y: 0.0,
-                model_x: upper_left.x,
-                model_y: upper_left.y,
-                scale_x: scale,
-                scale_y: scale,
-            },
-            raster_offset: 0.0,
-        };
+        let georef = || Georef::north_up(crs, (upper_left.x, upper_left.y), (scale, scale));
         let data: Vec<u8> = (0..100)
             .flat_map(|y| (0..100).flat_map(move |x| [x * 2, y * 2, 100]))
             .collect();
-        let source_crs = Crs::parse(crs).unwrap();
-        let inverse = georef().forward.invert().unwrap();
+        let Georef {
+            source_crs,
+            forward,
+            ..
+        } = georef();
+        let inverse = forward.invert().unwrap();
         tiles.par_iter().for_each(|&tile| {
             let got = render_raster(
                 &crs.replace(':', "_"),
@@ -1050,15 +1039,14 @@ mod tests {
     #[test]
     fn projected_rasters_are_rendered_on_both_sides_of_the_antimeridian() {
         // 170° to 190° in Mercator with the central meridian at 150°
-        let degree = 1f64.to_radians() * 6378137.0;
         let upper_left = Pt {
-            x: 20.0 * degree,
-            y: 10.0 * degree,
+            x: 20.0 * DEGREE,
+            y: 10.0 * DEGREE,
         };
         check_projected_raster(
             "EPSG:3832",
             upper_left,
-            0.2 * degree,
+            0.2 * DEGREE,
             &[(0, 0, 0), (1, 0, 0), (1, 1, 0), (5, 0, 15), (5, 31, 15)],
         );
         // Around 180° at 60°N
@@ -1092,34 +1080,20 @@ mod tests {
         let spec = |crs: &str, west: f64, scale: f64| SourceSpec {
             width: 100,
             height: 100,
-            georef: Georef {
-                source_crs: Crs::parse(crs).unwrap(),
-                forward: GeoTransform::TiePointAndPixelScale {
-                    raster_x: 0.0,
-                    raster_y: 50.0,
-                    model_x: west,
-                    model_y: 0.0,
-                    scale_x: scale,
-                    scale_y: scale,
-                },
-                raster_offset: 0.0,
+            georef: Georef::north_up(crs, (west, 50.0 * scale), (scale, scale)),
+            layout: ChunkLayout {
+                image_width: 100,
+                image_height: 100,
+                chunk_width: 100,
+                chunk_height: 100,
+                chunks_across: 1,
+                chunks_down: 1,
+                chunk_count: 1,
             },
-            layout: ChunkLayout::from_decoder(
-                &mut Decoder::new(BufReader::new(
-                    File::open(
-                        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                            .join("tests/fixtures/ycbcr-jpeg.tif"),
-                    )
-                    .unwrap(),
-                ))
-                .unwrap(),
-            )
-            .unwrap(),
         };
-        let degree = 1f64.to_radians() * 6378137.0;
         for (spec, expected) in [
-            (spec("EPSG:3832", 20.0 * degree, 0.2 * degree), 1),
-            (spec("EPSG:3857", 170.0 * degree, 0.2 * degree), 2),
+            (spec("EPSG:3832", 20.0 * DEGREE, 0.2 * DEGREE), 1),
+            (spec("EPSG:3857", 170.0 * DEGREE, 0.2 * DEGREE), 2),
             (spec("EPSG:4326", 170.0, 0.2), 2),
         ] {
             let specs = [spec];
