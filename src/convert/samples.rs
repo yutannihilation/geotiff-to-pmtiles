@@ -6,14 +6,13 @@
 //!
 //! Nodata is matched before scaling, because different values can have the same 8-bit value.
 
-use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
 use std::str::FromStr;
 
 use half::f16;
 use rayon::prelude::*;
-use tiff::decoder::{ChunkType, Decoder, DecodingResult, DecodingSampleType, Limits};
+use tiff::decoder::{Decoder, DecodingResult, DecodingSampleType};
 use tiff::tags::{ExtraSamples, PhotometricInterpretation, Tag};
 use tiff::{ColorType, TiffResult};
 
@@ -274,17 +273,15 @@ fn find_alpha<R: Read + Seek>(
 }
 
 /// What the samples of a source are.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct SampleFormat {
     pub(super) sample_type: DecodingSampleType,
     is_ycbcr: bool,
     /// Whether 0 is white. In this case, the `tiff` crate inverts the samples.
     is_inverted: bool,
-    // The fields below are not used for 8-bit sources, whose samples are used as they are decoded.
-    /// The band that is alpha
+    /// The band that is alpha. Not used for 8-bit sources, whose samples are used as they are
+    /// decoded.
     alpha: Option<usize>,
-    /// Chunks that are not in the file. GDAL can omit them if they have only nodata or 0.
-    missing_chunks: HashSet<u32>,
 }
 
 impl SampleFormat {
@@ -300,44 +297,24 @@ impl SampleFormat {
             is_inverted: decoder.get_tag_u32(Tag::PhotometricInterpretation)?
                 == u32::from(PhotometricInterpretation::WhiteIsZero.to_u16()),
             alpha: None,
-            missing_chunks: HashSet::new(),
         };
         if format.sample_type != DecodingSampleType::U8 {
             format.alpha = find_alpha(decoder)?;
-            let offsets = decoder.get_tag_u64_vec(match decoder.get_chunk_type() {
-                ChunkType::Strip => Tag::StripOffsets,
-                ChunkType::Tile => Tag::TileOffsets,
-            })?;
-            format.missing_chunks = (0..)
-                .zip(offsets)
-                .filter(|&(_, offset)| offset == 0)
-                .map(|(chunk_idx, _)| chunk_idx)
-                .collect();
         }
         Ok(format)
     }
 
-    /// Read a chunk with its original samples. `None` if all of them are nodata.
+    /// Read a chunk with its original samples.
     pub(super) fn read_chunk<R: Read + Seek>(
         &self,
         decoder: &mut Decoder<R>,
         chunk_idx: u32,
-        nodata: Option<NoDataSpec>,
-    ) -> TiffResult<Option<DecodingResult>> {
-        if self.missing_chunks.contains(&chunk_idx) {
-            if nodata.is_some_and(|nodata| nodata_fits(nodata, self.sample_type)) {
-                return Ok(None);
-            }
-            let layout = decoder.image_chunk_buffer_layout(chunk_idx)?;
-            let mut zeros = DecodingResult::U8(Vec::new());
-            zeros.resize_to(&layout, &Limits::default())?;
-            return Ok(Some(zeros));
-        }
+    ) -> TiffResult<DecodingResult> {
         let mut chunk = decoder.read_chunk(chunk_idx)?;
         if self.is_inverted {
             with_samples!(&mut chunk, samples => invert(samples));
         }
-        Ok(Some(chunk))
+        Ok(chunk)
     }
 
     /// The nodata value in the samples of [`Self::read_chunk()`].
@@ -503,7 +480,7 @@ fn scan_value_range(sources: &[&SourceFile]) -> Result<ValueRange, String> {
             let read = |decoder: &mut TiffResult<Decoder<_>>, chunk_idx| match decoder {
                 Ok(decoder) => source
                     .format
-                    .read_chunk(decoder, chunk_idx, source.nodata)
+                    .read_chunk(decoder, chunk_idx)
                     .map_err(|e| e.to_string()),
                 Err(e) => Err(e.to_string()),
             };
@@ -512,9 +489,6 @@ fn scan_value_range(sources: &[&SourceFile]) -> Result<ValueRange, String> {
                 move |decoder, chunk_idx| {
                     let chunk = read(decoder, chunk_idx)
                         .map_err(|e| format!("{}: {e}", source.path.display()))?;
-                    let Some(chunk) = chunk else {
-                        return Ok(ValueRange::EMPTY);
-                    };
                     let size = source.layout.chunk_data_dimensions(chunk_idx);
                     let format = &source.format;
                     Ok(with_samples!(chunk, samples => value_range_of_pixels(
@@ -627,7 +601,6 @@ mod tests {
             is_ycbcr: false,
             is_inverted: false,
             alpha,
-            missing_chunks: HashSet::new(),
         };
         convert_chunk(chunk, size, &format, nodata, range)
     }
