@@ -15,7 +15,8 @@
   - Miller Cylindrical on an ellipsoid (`+proj=mill` in a PROJ string) is an error for the same reason. Use `+proj=mill +R_A +datum=WGS84` for ESRI:54003.
 - `--src-crs` now overrides the CRS of the input files. Previously, it was ignored if a file had one.
 - Inputs that are not 8-bit (e.g. 16-bit integers or floats) are now scaled to 8 bits by the minimum and maximum of all input files instead of those of each TIFF tile or strip, which changes their colors. Unsigned 8-bit inputs are not affected.
-- `--nodata` and the `GDAL_NODATA` tag are now compared with the original values in the input files instead of the ones scaled to 8 bits. Files that are not 8-bit and have different `GDAL_NODATA` values (e.g. `-9999` and `-32768`), which were ignored, are now an error as for 8-bit files.
+- `--nodata` and the `GDAL_NODATA` tag are now compared with the original values in the input files instead of the ones scaled to 8 bits.
+- Without `--nodata`, each input file is now compared with its own `GDAL_NODATA` tag. Files with different values are no longer an error. Files without the tag no longer use the value of the other files; pass `--nodata` to use one value for all files.
 
 ### New features
 
@@ -32,6 +33,7 @@
 
 - Inputs that are not 8-bit no longer have visible seams between TIFF tiles or strips, and between input files.
 - Nodata values that don't fit 8 bits (e.g. `-9999`, `65535` or `nan`) are now supported, and no longer affect the colors of other pixels. NaN is always transparent.
+- In MinIsWhite files (`PhotometricInterpretation=0`), `--nodata` and the `GDAL_NODATA` tag are now compared with the original values. Previously, they were compared with the inverted ones, e.g. `255` made pixels with the value 0 transparent. If you passed an inverted value to `--nodata` because of this, pass the original one.
 - An alpha band that is not 8-bit is no longer scaled together with the colors. In multi-band files that are not 8-bit, a band that is not tagged as alpha (e.g. near infrared) no longer makes pixels transparent, and alpha is also found in the 5th or a later band.
 - Sparse files, in which some tiles or strips are missing, are now rejected with a clear error. They are not supported. Previously, the missing parts had random colors in uncompressed files, and compressed files failed while they were converted.
 - PixelIsArea rasters, i.e. most GeoTIFFs, are no longer shifted by half a source pixel to the upper left (north-west). This changes the output of nearly all inputs. PixelIsPoint rasters and inputs georeferenced with a world file were already placed correctly.

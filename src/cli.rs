@@ -16,7 +16,7 @@ pub struct Cli {
     /// Source CRS as an EPSG code (e.g. "EPSG:4326") or a PROJ string. Overrides the CRS of the input files.
     #[arg(long)]
     pub src_crs: Option<String>,
-    /// NoData value in the input files, e.g. "0", "-9999" or "255,255,255".
+    /// NoData value in the input files, e.g. "0", "-9999" or "255,255,255". If omitted, it is the GDAL_NODATA tag of each file.
     #[arg(long, allow_hyphen_values = true)]
     pub nodata: Option<String>,
     /// Values to map to 0 and 255 in the tiles, e.g. "0,4000". If omitted, it is the minimum and maximum of all input files. Ignored for 8-bit files, which are not scaled.

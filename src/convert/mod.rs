@@ -26,7 +26,7 @@ use self::cache::{ChunkKey, ChunkMap};
 use self::decoders::{DecoderPool, SourceDecoder};
 use self::render::{render_tile_chunked, source_margin};
 pub use self::samples::ValueRange;
-use self::samples::{SampleConversion, SampleFormat, convert_chunk, resolve_nodata, resolve_range};
+use self::samples::{SampleFormat, convert_chunk, resolve_nodata, resolve_range};
 use self::source::{ChunkLayout, ChunkedTiffSampler, SourceFile, SourceSampler};
 
 /// Tiles are written after each window of this many tiles. Controls memory: the encoded tiles of a
@@ -243,7 +243,7 @@ fn read_chunks(
     previous: ChunkMap,
     decoders: &DecoderPool,
     sources: &[SourceFile],
-    conversion: &SampleConversion,
+    range: ValueRange,
 ) -> Result<ChunkMap, Box<dyn std::error::Error>> {
     let mut chunk_map = previous;
     chunk_map.retain(|key| needed_chunks.contains(key));
@@ -256,9 +256,9 @@ fn read_chunks(
     missing.sort_unstable_by_key(|key| (key.source_idx, key.chunk_idx));
 
     let chunks = decoders.map_chunks(&missing, |decoder, key| {
-        let format = &sources[key.source_idx].format;
+        let SourceFile { format, nodata, .. } = &sources[key.source_idx];
         let (chunk, size) = format.read_chunk(decoder, key.chunk_idx)?;
-        Ok(convert_chunk(chunk, size, format, conversion))
+        Ok(convert_chunk(chunk, size, format, *nodata, range))
     })?;
     chunk_map.extend(missing.into_iter().zip(chunks));
     Ok(chunk_map)
@@ -325,7 +325,7 @@ pub fn convert(
 
     // Open all source TIFFs and compute layouts.
     let source_paths: Vec<_> = sources_meta.iter().map(|m| m.path.clone()).collect();
-    let (decoders, sources) = open_sources(source_paths)?;
+    let (decoders, mut sources) = open_sources(source_paths)?;
 
     let nodata_tags: Vec<_> = sources_meta
         .iter()
@@ -333,6 +333,9 @@ pub fn convert(
         .map(|(meta, source)| (meta.gdal_nodata.as_deref(), source.format.sample_type))
         .collect();
     let nodata = resolve_nodata(cli_nodata, &nodata_tags)?;
+    for (source, nodata) in sources.iter_mut().zip(nodata) {
+        source.nodata = nodata;
+    }
 
     let source_specs: Vec<SourceSpec> = sources_meta
         .into_iter()
@@ -370,10 +373,7 @@ pub fn convert(
     let (center_lon, _) = web_mercator_to_lonlat(nearest_x(center_x, 0.0), 0.0);
     let center_lat = (min_lat + max_lat) / 2.0;
 
-    let conversion = SampleConversion {
-        nodata,
-        range: resolve_range(range, &sources, &decoders, nodata)?,
-    };
+    let range = resolve_range(range, &sources, &decoders)?;
 
     let pmtiles_tile_type = match tile_format {
         TileFormat::Avif => TileType::Avif,
@@ -511,12 +511,12 @@ pub fn convert(
         );
 
         let mut encoded_tiles = Vec::with_capacity(window.len());
-        for (range, needed_chunks) in batches {
+        for (batch, needed_chunks) in batches {
             // Phase 2: Read all needed chunks that the previous batch didn't have (rayon).
-            chunk_map = read_chunks(&needed_chunks, chunk_map, &decoders, &sources, &conversion)?;
+            chunk_map = read_chunks(&needed_chunks, chunk_map, &decoders, &sources, range)?;
 
             // Phase 3: Render tiles in parallel with rayon. Fully transparent tiles are `None`.
-            let encoded: Vec<Option<Vec<u8>>> = selections[range.clone()]
+            let encoded: Vec<Option<Vec<u8>>> = selections[batch.clone()]
                 .par_iter()
                 .map_init(
                     || Vec::with_capacity(TILE_SIZE * TILE_SIZE * 4),
@@ -533,7 +533,7 @@ pub fn convert(
                 )
                 .collect::<Result<_, String>>()?;
 
-            encoded_tiles.extend(window[range].iter().copied().zip(encoded));
+            encoded_tiles.extend(window[batch].iter().copied().zip(encoded));
         }
 
         // Phase 4: Write the tiles of this window in order
@@ -566,7 +566,7 @@ pub fn convert(
     Ok(())
 }
 
-/// Check that all source TIFFs are supported, and get what is needed to read them.
+/// Check that all source TIFFs are supported, and get what is needed to read them, except nodata.
 fn open_sources(
     paths: Vec<PathBuf>,
 ) -> Result<(DecoderPool, Vec<SourceFile>), Box<dyn std::error::Error>> {
@@ -609,7 +609,11 @@ fn read_source(decoder: &mut SourceDecoder) -> Result<SourceFile, Box<dyn std::e
         )
     })?;
 
-    Ok(SourceFile { layout, format })
+    Ok(SourceFile {
+        layout,
+        format,
+        nodata: None,
+    })
 }
 
 #[cfg(test)]
@@ -800,12 +804,6 @@ mod tests {
         assert_eq!(part_count(150.0, 10, 315), 2);
     }
 
-    /// 8-bit samples are used as they are.
-    const U8_CONVERSION: SampleConversion = SampleConversion {
-        nodata: None,
-        range: ValueRange::EMPTY,
-    };
-
     /// Path of a temporary file. `name` must be unique among the tests.
     fn temp_tiff_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -852,7 +850,7 @@ mod tests {
             ChunkMap::default(),
             &decoders,
             &sources,
-            &U8_CONVERSION,
+            ValueRange::EMPTY,
         )
         .unwrap();
         std::fs::remove_file(path).unwrap();
@@ -1099,7 +1097,7 @@ mod tests {
             ChunkMap::default(),
             &decoders,
             &sources,
-            &U8_CONVERSION,
+            ValueRange::EMPTY,
         )
         .unwrap();
         keys.iter()
@@ -1139,7 +1137,7 @@ mod tests {
             ChunkMap::default(),
             &decoders,
             &sources,
-            &U8_CONVERSION,
+            ValueRange::EMPTY,
         )
         .unwrap();
         for source_idx in 0..2 {
@@ -1186,7 +1184,8 @@ mod tests {
 
         let mut chunk_map = ChunkMap::default();
         chunk_map.extend(previous);
-        let chunks = read_chunks(&needed, chunk_map, &decoders, &sources, &U8_CONVERSION).unwrap();
+        let chunks =
+            read_chunks(&needed, chunk_map, &decoders, &sources, ValueRange::EMPTY).unwrap();
         let data = |chunk_idx| chunks.get(&key(chunk_idx)).map(|chunk| &chunk.data[..]);
         assert_eq!(data(0), None);
         assert_eq!(data(1), Some(&[200; 3][..]));
@@ -1212,7 +1211,7 @@ mod tests {
             ChunkMap::default(),
             &decoders,
             &sources,
-            &U8_CONVERSION,
+            ValueRange::EMPTY,
         )
         .err()
         .unwrap()
@@ -1337,7 +1336,7 @@ mod tests {
                 ChunkMap::default(),
                 &decoders,
                 &sources,
-                &U8_CONVERSION,
+                ValueRange::EMPTY,
             )
             .unwrap();
             let samplers = make_samplers(&specs);
@@ -1496,6 +1495,27 @@ mod tests {
         Ok(())
     }
 
+    /// Gray value at `distance` from black in a range of `length`.
+    fn gray(distance: f64, length: f64) -> u8 {
+        ((distance / length).clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+
+    /// A raster of 40x40 pixels with `value(x)`, and with `nodata` in the 10 rows in the north.
+    fn raster_with_nodata<C: colortype::ColorType>(
+        name: &str,
+        nodata: C::Inner,
+        tag: Option<&str>,
+        value: impl Fn(u32) -> C::Inner,
+    ) -> DegreeRaster
+    where
+        C::Inner: Copy,
+        [C::Inner]: TiffValue,
+    {
+        DegreeRaster::new::<C, _>(name, false, (10.0, 50.0), (40, 40), tag, |x, y| {
+            [if y < 10 { nodata } else { value(x) }]
+        })
+    }
+
     #[test]
     fn all_chunks_of_all_files_are_scaled_equally() {
         // Each row is a chunk with its own minimum and maximum. The files are adjacent.
@@ -1515,8 +1535,7 @@ mod tests {
             (Some("10000,20000"), 10000.0, 20000.0),
         ] {
             check_converted_tile(&rasters, None, range, |x, y| {
-                let t = (f64::from(value(x, y)) - min) / (max - min);
-                Some((t.clamp(0.0, 1.0) * 255.0).round() as u8)
+                Some(gray(f64::from(value(x, y)) - min, max - min))
             })
             .unwrap();
         }
@@ -1525,62 +1544,20 @@ mod tests {
     #[test]
     fn nodata_is_matched_by_the_original_value() {
         // 100 to 139 from west to east, and nodata in the north
-        let raster = |name, nodata_in_file: f32, tag| {
-            DegreeRaster::new::<colortype::Gray32Float, _>(
-                name,
-                false,
-                (10.0, 50.0),
-                (40, 40),
-                tag,
-                move |x, y| {
-                    [if y < 10 {
-                        nodata_in_file
-                    } else {
-                        100.0 + x as f32
-                    }]
-                },
-            )
-        };
         for (name, nodata_in_file, tag, option) in [
             ("nodata_tag", -9999.0, Some("-9999"), None),
             ("nodata_option", -9999.0, None, Some("-9999")),
             ("nodata_min", f32::MIN, Some("-3.40282347e+38"), None),
             ("nodata_nan", f32::NAN, Some("nan"), None),
         ] {
-            let rasters = [raster(name, nodata_in_file, tag)];
+            let rasters = [raster_with_nodata::<colortype::Gray32Float>(
+                name,
+                nodata_in_file,
+                tag,
+                |x| 100.0 + x as f32,
+            )];
             check_converted_tile(&rasters, option, None, |x, y| {
-                (y >= 10).then_some((f64::from(x) / 39.0 * 255.0).round() as u8)
-            })
-            .unwrap();
-        }
-    }
-
-    #[test]
-    fn white_is_zero_uses_the_original_values() {
-        struct WhiteIsZero16;
-        impl colortype::ColorType for WhiteIsZero16 {
-            type Inner = u16;
-            const TIFF_VALUE: PhotometricInterpretation = PhotometricInterpretation::WhiteIsZero;
-            const BITS_PER_SAMPLE: &'static [u16] = &[16];
-            const SAMPLE_FORMAT: &'static [tags::SampleFormat] = &[tags::SampleFormat::Uint];
-
-            fn horizontal_predict(_: &[u16], _: &mut Vec<u16>) {
-                unreachable!()
-            }
-        }
-
-        // 100 to 139 from west to east, and nodata in the north
-        let rasters = [DegreeRaster::new::<WhiteIsZero16, _>(
-            "white_is_zero",
-            false,
-            (10.0, 50.0),
-            (40, 40),
-            None,
-            |x, y| [if y < 10 { 0 } else { 100 + x as u16 }],
-        )];
-        for range in [None, Some("100,139")] {
-            check_converted_tile(&rasters, Some("0"), range, |x, y| {
-                (y >= 10).then_some(255 - (f64::from(x) / 39.0 * 255.0).round() as u8)
+                (y >= 10).then_some(gray(f64::from(x), 39.0))
             })
             .unwrap();
         }
@@ -1636,5 +1613,166 @@ mod tests {
         }
         let err = check_converted_tile(&rasters, Some("-9999"), None, |_, _| None).unwrap_err();
         assert!(err.to_string().contains("--nodata"), "{err}");
+    }
+
+    /// The color type `C` with the smallest value as white.
+    struct MinIsWhite<C>(std::marker::PhantomData<C>);
+
+    impl<C: colortype::ColorType> colortype::ColorType for MinIsWhite<C> {
+        type Inner = C::Inner;
+        const TIFF_VALUE: PhotometricInterpretation = PhotometricInterpretation::WhiteIsZero;
+        const BITS_PER_SAMPLE: &'static [u16] = C::BITS_PER_SAMPLE;
+        const SAMPLE_FORMAT: &'static [tags::SampleFormat] = C::SAMPLE_FORMAT;
+
+        fn horizontal_predict(row: &[Self::Inner], result: &mut Vec<Self::Inner>) {
+            C::horizontal_predict(row, result);
+        }
+    }
+
+    #[test]
+    fn nodata_of_min_is_white_u8_is_the_original_value() {
+        let value = |x: u32| x as u8 * 6;
+        for (name, tag, north) in [
+            ("white_u8", Some("255"), None),
+            ("white_u8_without_nodata", None, Some(0)),
+        ] {
+            let rasters = [raster_with_nodata::<MinIsWhite<colortype::Gray8>>(
+                name, 255, tag, value,
+            )];
+            check_converted_tile(&rasters, None, None, |x, y| {
+                if y < 10 { north } else { Some(255 - value(x)) }
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn nodata_and_range_of_min_is_white_u16_are_original_values() {
+        let value = |x: u32| x as u16 * 15;
+        for (name, nodata, range, min, max) in [
+            ("white_u16", Some("65535"), None, 0.0, 585.0),
+            (
+                "white_u16_range",
+                Some("65535"),
+                Some("100,400"),
+                100.0,
+                400.0,
+            ),
+            ("white_u16_without_nodata", None, None, 0.0, 65535.0),
+        ] {
+            let rasters = [raster_with_nodata::<MinIsWhite<colortype::Gray16>>(
+                name, 65535, None, value,
+            )];
+            check_converted_tile(&rasters, nodata, range, |x, y| {
+                let v = if y < 10 { 65535 } else { value(x) };
+                (y >= 10 || nodata.is_none()).then_some(gray(max - f64::from(v), max - min))
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn nodata_of_min_is_white_floats_is_the_original_value() {
+        for (name, nodata, tag) in [
+            ("white_f32", -9999.0, "-9999"),
+            // `1 - (1 - v)` is not exactly `v`.
+            ("white_f32_rounded", 0.1, "0.1"),
+            ("white_f32_min", f32::MIN, "-3.40282347e+38"),
+        ] {
+            let rasters = [raster_with_nodata::<MinIsWhite<colortype::Gray32Float>>(
+                name,
+                nodata,
+                Some(tag),
+                |x| x as f32,
+            )];
+            check_converted_tile(&rasters, None, None, |x, y| {
+                (y >= 10).then_some(gray(f64::from(39 - x), 39.0))
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn each_file_is_compared_with_its_own_nodata() {
+        // Both files have a black border, which is nodata, and white next to it. As MinIsWhite, black
+        // is 255 and white is 0.
+        let black_is_255 = |x: u32| if x < 10 { 255 } else { x as u8 - 10 };
+        let size = (40, 20);
+        let rasters = [
+            DegreeRaster::new::<MinIsWhite<colortype::Gray8>, _>(
+                "border_255",
+                false,
+                (10.0, 50.0),
+                size,
+                Some("255"),
+                |x, _| [black_is_255(x)],
+            ),
+            DegreeRaster::new::<colortype::Gray8, _>(
+                "border_0",
+                false,
+                (10.0, 30.0),
+                size,
+                Some("0"),
+                |x, _| [255 - black_is_255(x)],
+            ),
+        ];
+        check_converted_tile(&rasters, None, None, |x, _| {
+            (x >= 10).then_some(255 - black_is_255(x))
+        })
+        .unwrap();
+
+        // 100 to 390, and nodata in the west. Without the tag, it is a value like any other, and the
+        // minimum of the range.
+        let rasters = [
+            ("own_nodata_1", 0, 10, -32768, Some("-32768")),
+            ("own_nodata_2", 10, 10, -9999, Some("-9999")),
+            ("own_nodata_none", 20, 20, -9999, None),
+        ]
+        .map(|(name, first_row, height, nodata, tag)| {
+            DegreeRaster::new::<colortype::GrayI16, _>(
+                name,
+                false,
+                (10.0, 50.0 - f64::from(first_row)),
+                (40, height),
+                tag,
+                |x, _| [if x < 10 { nodata } else { x as i16 * 10 }],
+            )
+        });
+        check_converted_tile(&rasters, None, None, |x, y| {
+            let v = if x < 10 { -9999 } else { x as i32 * 10 };
+            (x >= 10 || y >= 20).then_some(gray(f64::from(v + 9999), 390.0 + 9999.0))
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn min_is_white_files_share_the_range_with_other_files() {
+        // 0 to 390 in the north, 390 to 780 in the south
+        let value = |x: u32, y: u32| (x * 10 + if y < 20 { 0 } else { 390 }) as u16;
+        let size = (40, 20);
+        let rasters = [
+            DegreeRaster::new::<MinIsWhite<colortype::Gray16>, _>(
+                "mixed_white",
+                false,
+                (10.0, 50.0),
+                size,
+                None,
+                |x, y| [value(x, y)],
+            ),
+            DegreeRaster::new::<colortype::Gray16, _>(
+                "mixed_black",
+                false,
+                (10.0, 30.0),
+                size,
+                None,
+                |x, y| [value(x, y + 20)],
+            ),
+        ];
+        check_converted_tile(&rasters, None, None, |x, y| {
+            let v = f64::from(value(x, y));
+            let distance = if y < 20 { 780.0 - v } else { v };
+            Some(gray(distance, 780.0))
+        })
+        .unwrap();
     }
 }
