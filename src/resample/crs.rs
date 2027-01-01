@@ -96,10 +96,17 @@ impl Crs {
                 shift,
             });
         } else {
+            let proj_string = proj_string.trim_end_matches(" +type=crs");
+            let suggestion = if is_on_sphere(proj_string)? {
+                null_grid_suggestion(proj_string)
+            } else {
+                format!(
+                    "Specify it with a PROJ string, e.g. --src-crs \"{proj_string} +towgs84=<dx>,<dy>,<dz>\""
+                )
+            };
             return Err(format!(
-                "{name}: the shift from its datum ({}) to WGS 84 is unknown. Specify it with a PROJ string, e.g. --src-crs \"{} +towgs84=<dx>,<dy>,<dz>\"",
-                datum_name(datum),
-                proj_string.trim_end_matches(" +type=crs"),
+                "{name}: the shift from its datum ({}) to WGS 84 is unknown. {suggestion}",
+                datum_name(datum)
             )
             .into());
         }
@@ -112,10 +119,14 @@ impl Crs {
 
     fn from_proj_string(s: &str) -> Result<Self, Box<dyn std::error::Error>> {
         if !has_datum_shift(s) {
-            return Err(format!(
-                "the datum shift to WGS 84 is unknown for `{s}`: add +datum, +towgs84, or +nadgrids (+towgs84=0,0,0 if the datum is equivalent to WGS 84)"
-            )
-            .into());
+            let suggestion = if is_on_sphere(s)? {
+                null_grid_suggestion(s)
+            } else {
+                "Add +datum, +towgs84, or +nadgrids (+towgs84=0,0,0 if the datum is equivalent to WGS 84)".to_string()
+            };
+            return Err(
+                format!("the datum shift to WGS 84 is unknown for `{s}`. {suggestion}").into(),
+            );
         }
         Self::new(s.to_string(), s)
     }
@@ -347,10 +358,22 @@ fn datum_name(datum: &Datum) -> &str {
 /// This cannot be asked of the `Proj` itself, because proj4rs replaces the ellipsoid
 /// with a sphere for the projections that it implements only on a sphere.
 fn is_on_sphere(proj_string: &str) -> Result<bool, Box<dyn std::error::Error>> {
-    // The first one wins if a parameter is repeated
-    let longlat = Proj::from_proj_string(&format!("+proj=longlat {proj_string}"))?;
+    // The first one wins if a parameter is repeated. The null grid is for datums whose
+    // grids are not available (e.g. NAD27), which do not matter here.
+    let longlat = Proj::from_proj_string(&format!("+proj=longlat +nadgrids=@null {proj_string}"))
+        .map_err(|e| format!("CRS `{proj_string}` is not supported: {e}"))?;
     let (major, minor) = longlat.ellipse_parameters();
     Ok(major == minor)
+}
+
+/// What to do if the datum shift of a CRS on a sphere is unknown.
+///
+/// `+towgs84=0,0,0` would convert the latitudes to the WGS 84 ellipsoid (by up to about
+/// 21 km), but they are usually meant to be used as they are.
+fn null_grid_suggestion(proj_string: &str) -> String {
+    format!(
+        "To use the latitudes on the sphere as they are, specify --src-crs \"{proj_string} +nadgrids=@null\""
+    )
 }
 
 /// Whether a PROJ string says how its datum relates to WGS 84.
@@ -365,7 +388,7 @@ fn has_datum_shift(proj_string: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resample::ORIGIN_SHIFT as EDGE;
+    use crate::resample::types::ORIGIN_SHIFT as EDGE;
 
     /// Expected values are from PROJ 9.8.1.
     #[test]
@@ -629,13 +652,47 @@ mod tests {
 
     #[test]
     fn rejects_unknown_datum_shift() {
-        // NAD27, NAD27 (projected), ED50
-        for def in ["EPSG:4267", "EPSG:26710", "EPSG:4230"] {
+        for def in [
+            // NAD27, NAD27 (projected), ED50
+            "EPSG:4267",
+            "EPSG:26710",
+            "EPSG:4230",
+            "+proj=utm +zone=54 +ellps=GRS80",
+            // The ellipsoid defaults to WGS 84
+            "+proj=longlat",
+        ] {
             let e = parse_error(def);
-            assert!(e.contains("is unknown") && e.contains("+towgs84="), "{e}");
+            assert!(
+                e.contains("is unknown") && e.contains("+towgs84=") && !e.contains("@null"),
+                "{def}: {e}"
+            );
         }
-        let e = parse_error("+proj=utm +zone=54 +ellps=GRS80");
-        assert!(e.contains("is unknown"), "{e}");
+        let e = parse_error("+proj=longlat +ellps=unknown");
+        assert!(e.contains("is not supported"), "{e}");
+    }
+
+    #[test]
+    fn unknown_datum_shift_error_suggests_null_grid_for_sphere() {
+        let modis_y = 6371007.181 * 45f64.to_radians();
+        // All of the points are at 45°N
+        for (def, x, y, expected_lon) in [
+            ("+proj=longlat +R=6371007.181", 10.0, 45.0, 10.0),
+            ("+proj=longlat +a=6371000 +b=6371000", 10.0, 45.0, 10.0),
+            ("+proj=longlat +ellps=sphere", 10.0, 45.0, 10.0),
+            ("+proj=sinu +R=6371007.181", 0.0, modis_y, 0.0),
+            ("EPSG:10346", 10.0, 45.0, 10.0),
+        ] {
+            let e = parse_error(def);
+            assert!(!e.contains("+towgs84"), "{def}: {e}");
+            let suggested = e.split('"').nth(1).unwrap();
+            let crs = Crs::parse(suggested).unwrap();
+            let (x, y) = crs.to_web_mercator(x, y).unwrap();
+            let (lon, lat) = web_mercator_to_lonlat(x, y);
+            assert!(
+                (lon - expected_lon).abs() < 1e-9 && (lat - 45.0).abs() < 1e-9,
+                "{suggested}: got ({lon}, {lat})"
+            );
+        }
     }
 
     #[test]
