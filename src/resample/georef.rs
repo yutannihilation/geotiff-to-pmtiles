@@ -59,7 +59,8 @@ fn source_corners_merc_from_dims(
 ///
 /// The tile is an axis-aligned rectangle in Web Mercator, so a UV position is
 /// first placed linearly inside `bounds`, then reprojected into the source CRS
-/// and mapped to raster pixels with the inverse georeferencing transform.
+/// and mapped to raster pixels with the inverse georeferencing transform. Pixel
+/// centers are at integer coordinates for all raster types, as the samplers expect.
 /// [`TileMapping::refine`] evaluates this exact mapping at as many control
 /// points as needed to keep the interpolation error within `max_error_out_px`.
 ///
@@ -70,6 +71,7 @@ pub(crate) fn tile_mapping_in_georef_raster(
     max_error_out_px: f64,
 ) -> Result<TileMapping, Box<dyn std::error::Error>> {
     let inverse = georef.forward.invert()?;
+    let center_offset = georef.pixel_center_offset();
     let ul = bounds.ul;
     let width = bounds.ur.x - bounds.ul.x;
     let height = bounds.ll.y - bounds.ul.y;
@@ -77,7 +79,11 @@ pub(crate) fn tile_mapping_in_georef_raster(
         let merc_x = ul.x + width * u;
         let merc_y = ul.y + height * v;
         let (sx, sy) = georef.source_crs.web_mercator_to_crs(merc_x, merc_y)?;
-        Ok(inverse.apply(Pt { x: sx, y: sy }))
+        let p = inverse.apply(Pt { x: sx, y: sy });
+        Ok(Pt {
+            x: p.x - center_offset,
+            y: p.y - center_offset,
+        })
     })?;
 
     // Far from the area of the CRS, a cell can get a position on the raster by mistake:
@@ -89,7 +95,10 @@ pub(crate) fn tile_mapping_in_georef_raster(
     if mapping.cells() == TileMapping::MAX_CELLS {
         let half_cell = 0.5 / mapping.cells() as f64;
         mapping.retain_cells(|u, v, p| {
-            let p = georef.forward.apply(p);
+            let p = georef.forward.apply(Pt {
+                x: p.x + center_offset,
+                y: p.y + center_offset,
+            });
             georef
                 .source_crs
                 .to_web_mercator(p.x, p.y)
@@ -350,6 +359,7 @@ mod tests {
     /// Max interpolation error of `mapping` in output pixels over a dense sample.
     fn dense_error_out_px(georef: &Georef, bounds: &TileBounds, mapping: &TileMapping) -> f64 {
         let inverse = georef.forward.invert().unwrap();
+        let center_offset = georef.pixel_center_offset();
         let ul = mapping.point(0, 0);
         let ur = mapping.point(mapping.cells(), 0);
         let ll = mapping.point(0, mapping.cells());
@@ -366,7 +376,9 @@ mod tests {
                 let (sx, sy) = georef.source_crs.web_mercator_to_crs(mx, my).unwrap();
                 let exact = inverse.apply(Pt { x: sx, y: sy });
                 let approx = mapping.eval(u, v);
-                worst = worst.max((exact.x - approx.x).hypot(exact.y - approx.y) / scale);
+                let dx = exact.x - center_offset - approx.x;
+                let dy = exact.y - center_offset - approx.y;
+                worst = worst.max(dx.hypot(dy) / scale);
             }
         }
         worst
@@ -472,7 +484,7 @@ mod tests {
                 let p = mapping.eval(u, v);
                 let out_px =
                     (bounds.ur.x - bounds.ul.x) / TILE_SIZE as f64 / 100.0 * lat.to_radians().cos();
-                let err = (p.x - 50.0).hypot(p.y - 50.0) / out_px;
+                let err = (p.x - 49.5).hypot(p.y - 49.5) / out_px;
                 assert!(err <= 0.125, "{crs} z{z}: error {err} output px");
 
                 // No cell far from there touches the raster.
@@ -484,7 +496,7 @@ mod tests {
                         }
                         let c = mapping.corners(i, j);
                         let touches = |f: fn(&Pt) -> f64| {
-                            c.iter().any(|p| f(p) <= 100.0) && c.iter().any(|p| f(p) >= 0.0)
+                            c.iter().any(|p| f(p) <= 99.5) && c.iter().any(|p| f(p) >= -0.5)
                         };
                         assert!(
                             !(touches(|p| p.x) && touches(|p| p.y)),
@@ -498,22 +510,28 @@ mod tests {
 
     #[test]
     fn world_tile_of_global_raster_meets_error_target() {
-        let georef = Georef {
-            forward: GeoTransform::TiePointAndPixelScale {
-                raster_x: 0.0,
-                raster_y: 0.0,
-                model_x: -180.0,
-                model_y: 90.0,
-                scale_x: 0.1,
-                scale_y: 0.1,
-            },
-            ..wgs84_georef()
-        };
-        let bounds = tile_bounds_webmerc(0, 0, 0);
-        let mapping = tile_mapping_in_georef_raster(&georef, &bounds, 0.125).unwrap();
-        let n = mapping.cells();
-        assert_eq!(mapping.usable_cells().count(), n * n);
-        let err = dense_error_out_px(&georef, &bounds, &mapping);
-        assert!(err <= 0.125, "error {err} output px");
+        // Half a pixel of 10 degrees is larger than half a cell, so no cell would be usable
+        // if the check of the cells ignored the offset of the pixel centers.
+        for (degrees_per_px, raster_offset) in [(0.1, 0.0), (10.0, 0.0), (10.0, -0.5)] {
+            let georef = Georef {
+                forward: GeoTransform::TiePointAndPixelScale {
+                    raster_x: raster_offset,
+                    raster_y: raster_offset,
+                    model_x: -180.0,
+                    model_y: 90.0,
+                    scale_x: degrees_per_px,
+                    scale_y: degrees_per_px,
+                },
+                raster_offset,
+                ..wgs84_georef()
+            };
+            let bounds = tile_bounds_webmerc(0, 0, 0);
+            let mapping = tile_mapping_in_georef_raster(&georef, &bounds, 0.125).unwrap();
+            let n = mapping.cells();
+            assert_eq!(n, TileMapping::MAX_CELLS);
+            assert_eq!(mapping.usable_cells().count(), n * n);
+            let err = dense_error_out_px(&georef, &bounds, &mapping);
+            assert!(err <= 0.125, "error {err} output px");
+        }
     }
 }

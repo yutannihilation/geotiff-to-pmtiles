@@ -383,6 +383,14 @@ fn accumulate_average(
     (acc, area)
 }
 
+/// Index of the source pixel containing `t`. Pixel `k` covers `[k - 0.5, k + 0.5)`, so a
+/// position on the upper or left edge of the raster (-0.5) belongs to the first pixel, which
+/// `t.round()` would miss. The tolerance keeps it there despite rounding errors.
+fn nearest_pixel(t: f64) -> isize {
+    const TOLERANCE: f64 = 1e-6;
+    (t + 0.5 + TOLERANCE).floor() as isize
+}
+
 fn sample_nearest_opt(
     samplers: &mut [SourceSampler],
     source_idx: usize,
@@ -391,8 +399,8 @@ fn sample_nearest_opt(
     nodata: Option<NoDataSpec>,
     chunk_map: &HashMap<ChunkKey, ChunkData>,
 ) -> Result<Option<[u8; 4]>, Box<dyn std::error::Error>> {
-    let xi = x.round() as isize;
-    let yi = y.round() as isize;
+    let xi = nearest_pixel(x);
+    let yi = nearest_pixel(y);
     let Some(px) = samplers[source_idx].sample_pixel_opt(source_idx, xi, yi, chunk_map)? else {
         return Ok(None);
     };
@@ -684,6 +692,21 @@ mod tests {
             chunk_count: chunks_across * chunks_down,
         };
         (vec![SourceSampler { reader }], chunk_map)
+    }
+
+    #[test]
+    fn nearest_pixel_includes_the_upper_left_edge() {
+        for (t, expected) in [
+            (-0.51, -1),
+            (-0.5 - 1e-9, 0),
+            (-0.5, 0),
+            (0.0, 0),
+            (0.49, 0),
+            (0.5 - 1e-9, 1),
+            (0.5, 1),
+        ] {
+            assert_eq!(nearest_pixel(t), expected, "{t}");
+        }
     }
 
     fn cursor_at(x: f64, y: f64, step: f64) -> RowSampleCursor {

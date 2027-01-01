@@ -132,15 +132,16 @@ fn compute_chunk_requirements(
                 }
             };
 
-        // Raster-space bounding box over all control points of the mapping.
+        // Raster-space bounding box over all control points of the mapping. Pixel centers are
+        // at integer coordinates, so after adding the margin it is a range of pixel indices.
         let (mut min_rx, mut min_ry, mut max_rx, mut max_ry) = mapping.bbox();
 
         // Margin for the pixels the resampling kernel reads around each sample point.
         let (margin_x, margin_y) = source_margin(resampling, &mapping);
         min_rx = (min_rx - margin_x).max(0.0);
         min_ry = (min_ry - margin_y).max(0.0);
-        max_rx = (max_rx + margin_x).min(spec.width as f64);
-        max_ry = (max_ry + margin_y).min(spec.height as f64);
+        max_rx = (max_rx + margin_x).min(spec.width as f64 - 1.0);
+        max_ry = (max_ry + margin_y).min(spec.height as f64 - 1.0);
 
         // Map pixel bbox to chunk indices
         let layout = &spec.layout;
@@ -788,6 +789,165 @@ mod tests {
                 open_sources(&[path]).err().unwrap().to_string()
             });
             assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    /// A georeferenced RGB TIFF of 1 degree per pixel in EPSG:4326, one row per chunk. Its
+    /// upper-left corner is at `origin` for both raster types. Removed when dropped.
+    struct DegreeRaster(PathBuf);
+
+    impl DegreeRaster {
+        fn new(
+            name: &str,
+            is_point: bool,
+            origin: (f64, f64),
+            size: (u32, u32),
+            pixel: impl Fn(u32, u32) -> [u8; 3],
+        ) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "geotiff_to_pmtiles_{}_{name}_{is_point}.tif",
+                std::process::id()
+            ));
+            let mut encoder = TiffEncoder::new(File::create(&path).unwrap()).unwrap();
+            let mut image = encoder
+                .new_image::<colortype::RGB8>(size.0, size.1)
+                .unwrap();
+            image.rows_per_strip(1).unwrap();
+            // The tie point (0, 0) is the corner of the first pixel for PixelIsArea and its
+            // center for PixelIsPoint.
+            let shift = if is_point { 0.5 } else { 0.0 };
+            let tie_point = [0.0, 0.0, 0.0, origin.0 + shift, origin.1 - shift, 0.0];
+            let raster_type = if is_point { 2 } else { 1 };
+            let geokeys: [u16; 16] = [
+                [1, 1, 0, 3],
+                [1024, 0, 1, 2],
+                [1025, 0, 1, raster_type],
+                [2048, 0, 1, 4326],
+            ]
+            .concat()
+            .try_into()
+            .unwrap();
+            let tags = image.encoder();
+            tags.write_tag(Tag::ModelPixelScaleTag, &[1.0, 1.0, 0.0][..])
+                .unwrap();
+            tags.write_tag(Tag::ModelTiepointTag, &tie_point[..])
+                .unwrap();
+            tags.write_tag(Tag::GeoKeyDirectoryTag, &geokeys[..])
+                .unwrap();
+            let data: Vec<u8> = (0..size.1)
+                .flat_map(|y| (0..size.0).map(move |x| (x, y)))
+                .flat_map(|(x, y)| pixel(x, y))
+                .collect();
+            image.write_data(&data).unwrap();
+            Self(path)
+        }
+
+        /// Render a tile as RGBA, and check that all chunks it needs were requested.
+        fn render(&self, tile: (u8, u32, u32), resampling: Resampling) -> Vec<u8> {
+            let input = [self.0.to_str().unwrap().to_string()];
+            let meta = crate::resample::load_source_metadata(&input, None)
+                .unwrap()
+                .remove(0);
+            let (mut decoders, layouts) = open_sources(std::slice::from_ref(&self.0)).unwrap();
+            let specs = [SourceSpec::from_meta(meta, layouts[0].clone())];
+            let everywhere = [(
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::INFINITY,
+            )];
+            let (needed, selected) =
+                compute_chunk_requirements(tile, &specs, &everywhere, resampling);
+            let all = (0..layouts[0].chunk_count)
+                .map(|chunk_idx| ChunkKey {
+                    source_idx: 0,
+                    chunk_idx,
+                })
+                .collect();
+            let [out, out_all] = [needed, all].map(|keys| {
+                let chunks = read_chunks(&keys, &mut decoders, &layouts).unwrap();
+                let mut samplers = make_samplers(&specs);
+                let mut out = Vec::new();
+                render_tile_chunked(
+                    &mut samplers,
+                    &selected,
+                    resampling,
+                    None,
+                    &chunks,
+                    &mut out,
+                )
+                .unwrap();
+                out
+            });
+            assert!(
+                out == out_all,
+                "{resampling:?} {tile:?}: a chunk is missing"
+            );
+            out
+        }
+    }
+
+    impl Drop for DegreeRaster {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn edges_are_rendered_in_place_for_both_raster_types() {
+        // Red is 0 west of 15E and 255 east of it; green is 0 north of 10N and 255 south of it.
+        let pixel = |x, y| {
+            [
+                if x < 15 { 0 } else { 255 },
+                if y < 10 { 0 } else { 255 },
+                0,
+            ]
+        };
+        // 11.25E..22.5E, 0N..11.2N
+        let tile = (5, 17, 15);
+        let bounds = tile_bounds_webmerc(5, 17, 15);
+        let px_size = (bounds.ur.x - bounds.ul.x) / (TILE_SIZE as f64 - 1.0);
+        for is_point in [false, true] {
+            let raster = DegreeRaster::new("edges", is_point, (0.0, 20.0), (30, 20), pixel);
+            for resampling in [
+                Resampling::Nearest,
+                Resampling::Bilinear,
+                Resampling::Average,
+            ] {
+                let out = raster.render(tile, resampling);
+                // First column and row on the other side of the edges
+                let col = (0..TILE_SIZE).find(|i| out[i * 4] >= 128).unwrap();
+                let row = (0..TILE_SIZE)
+                    .find(|j| out[j * TILE_SIZE * 4 + 1] >= 128)
+                    .unwrap();
+                let x = bounds.ul.x + (col as f64 - 0.5) * px_size;
+                let y = bounds.ul.y - (row as f64 - 0.5) * px_size;
+                let (lon, lat) = web_mercator_to_lonlat(x, y);
+                // About 1 output pixel. The reprojection error is up to 0.125 of it.
+                assert!(
+                    (lon - 15.0).abs() < 0.02 && (lat - 10.0).abs() < 0.02,
+                    "is_point={is_point} {resampling:?}: edges at {lon}, {lat}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn world_raster_has_no_gap_at_the_antimeridian() {
+        // The first column of output pixels is exactly on the edge of the raster. Only nearest
+        // can miss it, because the other methods read the pixels on both sides.
+        for is_point in [false, true] {
+            let raster =
+                DegreeRaster::new("world", is_point, (-180.0, 90.0), (360, 180), |_, _| {
+                    [255; 3]
+                });
+            for tile in [(0, 0, 0), (3, 0, 2)] {
+                let out = raster.render(tile, Resampling::Nearest);
+                let gaps = (0..TILE_SIZE)
+                    .filter(|j| out[j * TILE_SIZE * 4 + 3] == 0)
+                    .count();
+                assert_eq!(gaps, 0, "is_point={is_point} {tile:?}");
+            }
         }
     }
 }

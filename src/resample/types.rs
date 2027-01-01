@@ -131,7 +131,18 @@ impl NoDataSpec {
 pub(crate) struct Georef {
     pub(crate) source_crs: Crs,
     pub(crate) forward: GeoTransform,
+    /// Position of the upper-left corner of the first pixel in the raster coordinates of
+    /// `forward`: 0.0 if integers are pixel corners (PixelIsArea), -0.5 if they are pixel
+    /// centers (PixelIsPoint and world files).
     pub(crate) raster_offset: f64,
+}
+
+impl Georef {
+    /// Position of the center of the first pixel in the raster coordinates of `forward`.
+    /// Subtract it to get coordinates in which pixel centers are integers.
+    pub(crate) fn pixel_center_offset(&self) -> f64 {
+        self.raster_offset + 0.5
+    }
 }
 
 pub(crate) struct SourceMetadata {
