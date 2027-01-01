@@ -31,12 +31,12 @@ struct RowSampleCursor {
 }
 
 pub(super) fn render_tile_chunked(
-    sources: &mut [SourceSampler],
+    sources: &[SourceSampler],
     selected: &[(usize, TileMapping)],
     resampling: Resampling,
     chunk_map: &HashMap<ChunkKey, ChunkData>,
     out: &mut Vec<u8>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) {
     out.clear();
     out.resize(TILE_SIZE * TILE_SIZE * 4, 0);
     // Match once per tile so each method gets its own monomorphized pixel loop.
@@ -52,7 +52,7 @@ pub(super) fn render_tile_chunked(
             })
         }),
         Resampling::Average => fill_tile(out, selected, |cursors| {
-            Ok(sample_average_multi(sources, cursors, chunk_map))
+            sample_average_multi(sources, cursors, chunk_map)
         }),
     }
 }
@@ -61,14 +61,9 @@ pub(super) fn render_tile_chunked(
 /// valid sample wins; transparent if none does.
 fn first_valid(
     cursors: &[RowSampleCursor],
-    mut sample: impl FnMut(&RowSampleCursor) -> Result<Option<[u8; 4]>, Box<dyn std::error::Error>>,
-) -> Result<[u8; 4], Box<dyn std::error::Error>> {
-    for c in cursors {
-        if let Some(px) = sample(c)? {
-            return Ok(px);
-        }
-    }
-    Ok([0, 0, 0, 0])
+    sample: impl FnMut(&RowSampleCursor) -> Option<[u8; 4]>,
+) -> [u8; 4] {
+    cursors.iter().find_map(sample).unwrap_or([0, 0, 0, 0])
 }
 
 /// Output pixels 0 and `TILE_SIZE - 1` sit on opposite tile edges, so one output pixel
@@ -113,8 +108,8 @@ pub(super) fn source_margin(resampling: Resampling, mapping: &TileMapping) -> (f
 fn fill_tile(
     out: &mut [u8],
     selected: &[(usize, TileMapping)],
-    mut sample: impl FnMut(&[RowSampleCursor]) -> Result<[u8; 4], Box<dyn std::error::Error>>,
-) -> Result<(), Box<dyn std::error::Error>> {
+    mut sample: impl FnMut(&[RowSampleCursor]) -> [u8; 4],
+) {
     // Render one TILE_SIZE x TILE_SIZE output tile in scanline order.
     let denom = pixel_step_denom();
     let mut cursors = Vec::with_capacity(selected.len());
@@ -126,9 +121,8 @@ fn fill_tile(
     {
         let v = if TILE_SIZE > 1 { j as f64 / denom } else { 0.0 };
         refill_row_cursors(&mut cursors, selected, v, denom);
-        render_row(&mut cursors, selected, v, denom, row, &mut sample)?;
+        render_row(&mut cursors, selected, v, denom, row, &mut sample);
     }
-    Ok(())
 }
 
 /// Render one output row. The row is processed in segments between cell
@@ -140,9 +134,8 @@ fn render_row<F>(
     denom: f64,
     row: &mut [u8],
     mut sample: F,
-) -> Result<(), Box<dyn std::error::Error>>
-where
-    F: FnMut(&[RowSampleCursor]) -> Result<[u8; 4], Box<dyn std::error::Error>>,
+) where
+    F: FnMut(&[RowSampleCursor]) -> [u8; 4],
 {
     let mut i = 0;
     while i < TILE_SIZE {
@@ -153,7 +146,7 @@ where
             .unwrap_or(TILE_SIZE)
             .min(TILE_SIZE);
         for i in i..seg_end {
-            let px = sample(cursors)?;
+            let px = sample(cursors);
             row[i * 4..i * 4 + 4].copy_from_slice(&px);
             advance_cursors(cursors);
         }
@@ -166,7 +159,6 @@ where
             }
         }
     }
-    Ok(())
 }
 
 fn refill_row_cursors(
@@ -388,12 +380,12 @@ fn nearest_pixel(t: f64, len: usize) -> isize {
 }
 
 fn sample_nearest_opt(
-    samplers: &mut [SourceSampler],
+    samplers: &[SourceSampler],
     source_idx: usize,
     x: f64,
     y: f64,
     chunk_map: &HashMap<ChunkKey, ChunkData>,
-) -> Result<Option<[u8; 4]>, Box<dyn std::error::Error>> {
+) -> Option<[u8; 4]> {
     let reader = &samplers[source_idx].reader;
     let xi = nearest_pixel(x, reader.width);
     let yi = nearest_pixel(y, reader.height);
@@ -401,12 +393,12 @@ fn sample_nearest_opt(
 }
 
 fn sample_bilinear_opt(
-    samplers: &mut [SourceSampler],
+    samplers: &[SourceSampler],
     source_idx: usize,
     x: f64,
     y: f64,
     chunk_map: &HashMap<ChunkKey, ChunkData>,
-) -> Result<Option<[u8; 4]>, Box<dyn std::error::Error>> {
+) -> Option<[u8; 4]> {
     let x0 = x.floor();
     let y0 = y.floor();
     let x1 = x0 + 1.0;
@@ -415,43 +407,14 @@ fn sample_bilinear_opt(
     let ty = y - y0;
 
     // Weighted 2x2 neighborhood around (x, y); invalid/nodata neighbors are skipped.
+    let sample = |x: f64, y: f64| {
+        samplers[source_idx].sample_pixel_opt(source_idx, x as isize, y as isize, chunk_map)
+    };
     let samples = [
-        (
-            samplers[source_idx].sample_pixel_opt(
-                source_idx,
-                x0 as isize,
-                y0 as isize,
-                chunk_map,
-            )?,
-            (1.0 - tx) * (1.0 - ty),
-        ),
-        (
-            samplers[source_idx].sample_pixel_opt(
-                source_idx,
-                x1 as isize,
-                y0 as isize,
-                chunk_map,
-            )?,
-            tx * (1.0 - ty),
-        ),
-        (
-            samplers[source_idx].sample_pixel_opt(
-                source_idx,
-                x0 as isize,
-                y1 as isize,
-                chunk_map,
-            )?,
-            (1.0 - tx) * ty,
-        ),
-        (
-            samplers[source_idx].sample_pixel_opt(
-                source_idx,
-                x1 as isize,
-                y1 as isize,
-                chunk_map,
-            )?,
-            tx * ty,
-        ),
+        (sample(x0, y0), (1.0 - tx) * (1.0 - ty)),
+        (sample(x1, y0), tx * (1.0 - ty)),
+        (sample(x0, y1), (1.0 - tx) * ty),
+        (sample(x1, y1), tx * ty),
     ];
 
     let mut acc = [0.0_f64; 4];
@@ -467,14 +430,14 @@ fn sample_bilinear_opt(
     }
 
     if wsum <= f64::EPSILON {
-        return Ok(None);
+        return None;
     }
 
     let mut out = [0_u8; 4];
     for c in 0..4 {
         out[c] = (acc[c] / wsum).round().clamp(0.0, 255.0) as u8;
     }
-    Ok(Some(out))
+    Some(out)
 }
 
 #[cfg(test)]
@@ -515,9 +478,8 @@ mod tests {
             let mut seen = Vec::new();
             render_row(&mut cursors, &selected, v, denom, &mut row, |cursors| {
                 seen.push(cursors.to_vec());
-                Ok([1, 2, 3, 4])
-            })
-            .unwrap();
+                [1, 2, 3, 4]
+            });
 
             assert_eq!(seen.len(), TILE_SIZE);
             assert_eq!(row, [1u8, 2, 3, 4].repeat(TILE_SIZE));
@@ -573,10 +535,9 @@ mod tests {
             Resampling::Bilinear,
             Resampling::Average,
         ] {
-            let (mut samplers, chunk_map) = test_source();
+            let (samplers, chunk_map) = test_source();
             let mut out = Vec::new();
-            render_tile_chunked(&mut samplers, &selected, resampling, &chunk_map, &mut out)
-                .unwrap();
+            render_tile_chunked(&samplers, &selected, resampling, &chunk_map, &mut out);
             for (idx, px) in out.as_chunks::<4>().0.iter().enumerate() {
                 let (i, j) = (idx % TILE_SIZE, idx / TILE_SIZE);
                 // Without the unusable quarter, which ends at 255, the 5x4 px raster would
@@ -623,9 +584,8 @@ mod tests {
                 // Footprint plus the half pixel its edge pixels extend beyond it.
                 assert!(c.x - hx - 0.5 >= min_x - margin_x && c.x + hx + 0.5 <= max_x + margin_x);
                 assert!(c.y - hy - 0.5 >= min_y - margin_y && c.y + hy + 0.5 <= max_y + margin_y);
-                Ok([0, 0, 0, 0])
-            })
-            .unwrap();
+                [0, 0, 0, 0]
+            });
         }
         // The mean-step bound (bbox / denom) is too small for this mapping.
         assert!(worst_y > (max_y - min_y) / denom);
@@ -711,7 +671,7 @@ mod tests {
 
     #[test]
     fn average_equals_bilinear_when_upsampling() {
-        let (mut samplers, chunk_map) = test_source();
+        let (samplers, chunk_map) = test_source();
         // Footprints from 1/64 of a source pixel up to exactly one source pixel.
         for step in [1.0 / 64.0, 0.25, 1.0] {
             // Positions inside, on the edges of, and just outside the raster.
@@ -720,9 +680,8 @@ mod tests {
                     let (x, y) = (xi as f64 * 0.1, yi as f64 * 0.1);
                     let c = cursor_at(x, y, step);
                     let average = sample_average_multi(&samplers, &[c], &chunk_map);
-                    let bilinear = sample_bilinear_opt(&mut samplers, 0, x, y, &chunk_map)
-                        .unwrap()
-                        .unwrap_or([0, 0, 0, 0]);
+                    let bilinear =
+                        sample_bilinear_opt(&samplers, 0, x, y, &chunk_map).unwrap_or([0, 0, 0, 0]);
                     for ch in 0..4 {
                         assert!(
                             average[ch].abs_diff(bilinear[ch]) <= 1,
