@@ -29,13 +29,14 @@ pub use self::samples::ValueRange;
 use self::samples::{SampleConversion, SampleFormat, convert_chunk, resolve_nodata, resolve_range};
 use self::source::{ChunkLayout, ChunkedTiffSampler, SourceFile, SourceSampler};
 
-/// Maximum number of tiles in a batch. Controls memory: the encoded tiles of a batch are kept
-/// until all of them are rendered.
-const MAX_BATCH_TILES: usize = 256;
+/// Tiles are written after each window of this many tiles. Controls memory: the encoded tiles of a
+/// window are kept until all of them are rendered. A window is rendered in one or more batches.
+const WINDOW_TILES: usize = 256;
 
 /// Maximum number of source pixels decoded for a batch, unless a single tile needs more.
 /// Controls memory: all TIFF chunks that a batch needs are decoded before rendering. At low zoom
-/// levels, `MAX_BATCH_TILES` tiles can cover the whole input.
+/// levels, `WINDOW_TILES` tiles can cover the whole input. A decoded pixel takes 1 byte (gray)
+/// to 5 bytes (RGBA with nodata), or more for 8-bit files with more bands.
 const MAX_BATCH_PIXELS: u64 = 1 << 26;
 
 #[allow(dead_code)]
@@ -129,13 +130,6 @@ fn tile_columns(parts: &[SourcePart], z: u8) -> BTreeSet<u32> {
         .collect()
 }
 
-struct TileJob {
-    tile_id: u64,
-    z: u8,
-    x: u32,
-    y: u32,
-}
-
 /// Compute which TIFF chunks a tile needs from each source.
 ///
 /// A source is selected twice if the tile needs two parts of it, e.g. both ends of a
@@ -214,15 +208,16 @@ fn compute_chunk_requirements(
 ///
 /// Returns the tiles and the chunks of each batch.
 fn split_batches(
-    tile_chunks: &[HashSet<ChunkKey>],
+    tile_chunks: Vec<HashSet<ChunkKey>>,
     chunk_pixels: impl Fn(&ChunkKey) -> u64,
     max_pixels: u64,
 ) -> Vec<(Range<usize>, HashSet<ChunkKey>)> {
+    let tile_count = tile_chunks.len();
     let mut batches = Vec::new();
     let mut start = 0;
     let mut batch_chunks = HashSet::new();
     let mut batch_pixels = 0;
-    for (i, chunks) in tile_chunks.iter().enumerate() {
+    for (i, chunks) in tile_chunks.into_iter().enumerate() {
         let added: u64 = chunks.difference(&batch_chunks).map(&chunk_pixels).sum();
         if i > start && batch_pixels + added > max_pixels {
             batches.push((start..i, std::mem::take(&mut batch_chunks)));
@@ -233,8 +228,8 @@ fn split_batches(
         }
         batch_chunks.extend(chunks);
     }
-    if start < tile_chunks.len() {
-        batches.push((start..tile_chunks.len(), batch_chunks));
+    if start < tile_count {
+        batches.push((start..tile_count, batch_chunks));
     }
     batches
 }
@@ -411,7 +406,7 @@ pub fn convert(
     let mut skipped_empty_by_zoom = vec![0usize; zoom_span];
     let mut transparent_by_zoom = vec![0usize; zoom_span];
     let mut tiles_by_zoom = vec![0usize; zoom_span];
-    let mut jobs = Vec::<TileJob>::new();
+    let mut tiles = Vec::<TileCoord>::new();
 
     for z in min_zoom..=max_zoom {
         let (_, y_min) = webmerc_to_tile(bounds.min_x, bounds.max_y, z);
@@ -419,7 +414,7 @@ pub fn convert(
         let columns = tile_columns(&source_parts, z);
 
         let tile_capacity = columns.len() * (y_max - y_min + 1) as usize;
-        jobs.reserve(tile_capacity);
+        tiles.reserve(tile_capacity);
         for y in y_min..=y_max {
             for &x in &columns {
                 let tile = tile_bounds_webmerc(z, x, y);
@@ -431,9 +426,7 @@ pub fn convert(
                     skipped_empty_by_zoom[zi] += 1;
                     continue;
                 }
-                let coord = TileCoord::new(z, x, y)?;
-                let tile_id = TileId::from(coord).value();
-                jobs.push(TileJob { tile_id, z, x, y });
+                tiles.push(TileCoord::new(z, x, y)?);
                 tiles_by_zoom[zi] += 1;
             }
         }
@@ -449,12 +442,12 @@ pub fn convert(
         println!("z={z}: rendering {total_tiles} tile(s)");
     }
 
-    let total_tiles = jobs.len();
+    let total_tiles = tiles.len();
     println!("rendering {} tile(s) [0%]", total_tiles);
 
-    // Render and write in ascending tile_id order, which PMTiles needs for clustered output. It is
-    // a Hilbert curve within each zoom level, so consecutive tiles are close to each other.
-    jobs.sort_unstable_by_key(|job| job.tile_id);
+    // Write in ascending tile_id order, which PMTiles needs for clustered output. It is a Hilbert
+    // curve within each zoom level, so consecutive tiles are close to each other.
+    tiles.sort_by_cached_key(|&tile| TileId::from(tile));
 
     // --- Batch-based pipeline ---
     //
@@ -490,13 +483,17 @@ pub fn convert(
     let mut chunk_map = ChunkMap::default();
     let samplers = make_samplers(&source_specs);
 
-    for jobs in jobs.chunks(MAX_BATCH_TILES) {
+    for window in tiles.chunks_mut(WINDOW_TILES) {
+        // Render row by row. A strip is as wide as the image, so it would be decoded repeatedly
+        // for the batches of this window if they followed the Hilbert curve.
+        window.sort_unstable_by_key(|tile| (tile.z(), tile.y(), tile.x()));
+
         // Phase 1: Compute chunk requirements (rayon), and split the tiles into batches.
-        let (tile_chunks, selections): (Vec<_>, Vec<_>) = jobs
+        let (tile_chunks, selections): (Vec<_>, Vec<_>) = window
             .par_iter()
-            .map(|job| {
+            .map(|tile| {
                 compute_chunk_requirements(
-                    (job.z, job.x, job.y),
+                    (tile.z(), tile.x(), tile.y()),
                     &source_specs,
                     &source_parts,
                     resampling,
@@ -504,7 +501,7 @@ pub fn convert(
             })
             .unzip();
         let batches = split_batches(
-            &tile_chunks,
+            tile_chunks,
             |key| {
                 source_specs[key.source_idx]
                     .layout
@@ -513,12 +510,13 @@ pub fn convert(
             MAX_BATCH_PIXELS,
         );
 
-        for (tiles, needed_chunks) in batches {
+        let mut encoded_tiles = Vec::with_capacity(window.len());
+        for (range, needed_chunks) in batches {
             // Phase 2: Read all needed chunks that the previous batch didn't have (rayon).
             chunk_map = read_chunks(&needed_chunks, chunk_map, &decoders, &sources, &conversion)?;
 
             // Phase 3: Render tiles in parallel with rayon. Fully transparent tiles are `None`.
-            let encoded_tiles: Vec<Option<Vec<u8>>> = selections[tiles.clone()]
+            let encoded: Vec<Option<Vec<u8>>> = selections[range.clone()]
                 .par_iter()
                 .map_init(
                     || Vec::with_capacity(TILE_SIZE * TILE_SIZE * 4),
@@ -527,26 +525,30 @@ pub fn convert(
                         if rgba_buf.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
                             Ok(None)
                         } else {
-                            encode_tile(rgba_buf).map(Some).map_err(|e| e.to_string())
+                            encode_tile(rgba_buf)
+                                .map(Some)
+                                .map_err(|e| format!("tile render/encode failed: {e}"))
                         }
                     },
                 )
-                .collect::<Result<_, String>>()
-                .map_err(|e| format!("tile render/encode failed: {e}"))?;
+                .collect::<Result<_, String>>()?;
 
-            // Phase 4: Write the tiles of this batch in order
-            for (job, encoded) in jobs[tiles].iter().zip(encoded_tiles) {
-                match encoded {
-                    Some(bytes) => writer.add_tile(TileCoord::new(job.z, job.x, job.y)?, &bytes)?,
-                    None => transparent_by_zoom[(job.z - min_zoom) as usize] += 1,
-                }
-                written += 1;
-                let percent = (written * 100) / total_tiles;
-                let bucket = percent / 10;
-                if bucket > reported_bucket {
-                    reported_bucket = bucket;
-                    println!("{percent}% ({written}/{total_tiles})");
-                }
+            encoded_tiles.extend(window[range].iter().copied().zip(encoded));
+        }
+
+        // Phase 4: Write the tiles of this window in order
+        encoded_tiles.sort_by_cached_key(|&(tile, _)| TileId::from(tile));
+        for (tile, encoded) in encoded_tiles {
+            match encoded {
+                Some(bytes) => writer.add_tile(tile, &bytes)?,
+                None => transparent_by_zoom[(tile.z() - min_zoom) as usize] += 1,
+            }
+            written += 1;
+            let percent = (written * 100) / total_tiles;
+            let bucket = percent / 10;
+            if bucket > reported_bucket {
+                reported_bucket = bucket;
+                println!("{percent}% ({written}/{total_tiles})");
             }
         }
     }
@@ -719,11 +721,11 @@ mod tests {
                 source_idx: 0,
                 chunk_idx,
             };
-            let tile_chunks: Vec<HashSet<_>> = tiles
+            let tile_chunks = tiles
                 .iter()
                 .map(|chunks| chunks.iter().map(key).collect())
                 .collect();
-            split_batches(&tile_chunks, |key| key.chunk_idx.into(), max_pixels)
+            split_batches(tile_chunks, |key| key.chunk_idx.into(), max_pixels)
                 .into_iter()
                 .map(|(tiles, chunks)| {
                     let chunks = BTreeSet::from_iter(chunks.iter().map(|key| key.chunk_idx));
