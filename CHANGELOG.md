@@ -19,6 +19,10 @@
 
 - Add `--resampling average`, which averages all source pixels covered by each output pixel. It avoids aliasing at zoom levels where the source is downsampled and equals `bilinear` where the source is upsampled.
 
+### Performance improvements
+
+- TIFF chunks are now decoded in parallel, which makes the conversion of compressed files faster. Chunks that are needed again shortly after are no longer decoded again. ([#69](https://github.com/yutannihilation/geotiff-to-pmtiles/issues/69))
+
 ### Bug fixes
 
 - PixelIsArea rasters, i.e. most GeoTIFFs, are no longer shifted by half a source pixel to the upper left (north-west). This changes the output of nearly all inputs. PixelIsPoint rasters and inputs georeferenced with a world file were already placed correctly.
@@ -33,6 +37,7 @@
 - The bounds of rasters in a projected CRS now include the middle of the edges, not only the corners. Previously, tiles could be missing at an edge that is curved in Web Mercator.
 - GeoTIFFs with a custom projection (without an EPSG code) are now a clear error. Previously, projected coordinates were treated as degrees.
 - GeoTIFFs with YCbCr color (mostly JPEG-compressed) are now converted with correct colors. Previously, Y, Cb and Cr were treated as R, G and B. Uncommon kinds of YCbCr that cannot be converted are an error.
+- Conversion of many input files no longer fails with "Too many open files". Only a limited number of files is kept open. ([#68](https://github.com/yutannihilation/geotiff-to-pmtiles/issues/68))
 
 ## [v0.0.14] (2026-03-31)
 
