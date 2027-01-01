@@ -69,7 +69,7 @@ impl Crs {
     pub(crate) fn from_epsg(code: i32) -> Result<Self, Box<dyn std::error::Error>> {
         let name = format!("EPSG:{code}");
         let definition = epsg_utils::epsg_to_wkt2(code)
-            .and_then(epsg_utils::parse_wkt2)
+            .and_then(|wkt2| epsg_utils::parse_wkt2(&wkt2))
             .map_err(|e| format!("{name}: {e}"))?;
         let datum = horizontal_datum(&definition)
             .ok_or_else(|| format!("{name} is not a projected or geographic CRS"))?;
