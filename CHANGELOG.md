@@ -3,6 +3,8 @@
 <!-- next-header -->
 ## [Unreleased] (ReleaseDate)
 
+## [v0.0.15] (2027-01-01)
+
 This release changes the output of nearly all inputs. Most of the differences are too small to see. The changes that can require action are the handling of CRSs, and of inputs that are not 8-bit.
 
 ### Breaking changes
@@ -122,7 +124,8 @@ These affect inputs in a CRS other than Web Mercator. Tiles at fine zoom levels 
 - Fixed LZW decompression for files using LSB bit order by trying multiple decoder configurations (#14).
 
 <!-- next-url -->
-[Unreleased]: https://github.com/yutannihilation/geotiff-to-pmtiles/compare/v0.0.14...HEAD
+[Unreleased]: https://github.com/yutannihilation/geotiff-to-pmtiles/compare/v0.0.15...HEAD
+[v0.0.15]: https://github.com/yutannihilation/geotiff-to-pmtiles/compare/v0.0.14...v0.0.15
 [v0.0.14]: https://github.com/yutannihilation/geotiff-to-pmtiles/compare/v0.0.13...v0.0.14
 [v0.0.13]: https://github.com/yutannihilation/geotiff-to-pmtiles/compare/v0.0.12...v0.0.13
 [v0.0.12]: https://github.com/yutannihilation/geotiff-to-pmtiles/compare/v0.0.11...v0.0.12
