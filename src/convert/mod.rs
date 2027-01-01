@@ -204,7 +204,7 @@ fn compute_chunk_requirements(
 }
 
 /// Split consecutive tiles into batches that need at most `max_pixels` source pixels each, or
-/// more if it is a single tile. `tile_chunks` are the chunks that each tile needs.
+/// more if a single tile does. `tile_chunks` are the chunks that each tile needs.
 ///
 /// Returns the tiles and the chunks of each batch.
 fn split_batches(
@@ -219,7 +219,7 @@ fn split_batches(
     let mut batch_pixels = 0;
     for (i, chunks) in tile_chunks.into_iter().enumerate() {
         let added: u64 = chunks.difference(&batch_chunks).map(&chunk_pixels).sum();
-        if i > start && batch_pixels + added > max_pixels {
+        if i > start && added > 0 && batch_pixels + added > max_pixels {
             batches.push((start..i, std::mem::take(&mut batch_chunks)));
             start = i;
             batch_pixels = chunks.iter().map(&chunk_pixels).sum();
@@ -739,7 +739,12 @@ mod tests {
             split(&[&[1, 4], &[4, 5], &[1, 5], &[2, 5], &[]], 10),
             [(0..3, vec![1, 4, 5]), (3..5, vec![2, 5])]
         );
-        // A tile that needs more than the limit is a batch of its own.
+        // Tiles that need the same chunks are together even if these exceed the limit.
+        assert_eq!(
+            split(&[&[11, 12], &[12], &[11, 12], &[1]], 10),
+            [(0..3, vec![11, 12]), (3..4, vec![1])]
+        );
+        // Otherwise, a tile that needs more than the limit is a batch of its own.
         assert_eq!(
             split(&[&[1], &[11, 12], &[2], &[20]], 10),
             [
