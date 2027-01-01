@@ -12,6 +12,7 @@ Relevant code paths:
 - `src/resample/georef.rs`
 - `src/resample/types.rs`
 - `src/resample/nodata.rs`
+- `src/convert/samples.rs`
 
 ## Big Picture
 
@@ -214,9 +215,9 @@ Rows of the box are read chunk segment by chunk segment (`for_each_pixel_in_row(
 - one value: grayscale (e.g. `0`)
 - three values: RGB (e.g. `255,255,255`)
 
-`NoDataSpec::is_nodata()` checks RGB channels only.
+`is_nodata()` in `src/convert/samples.rs` checks RGB channels only. It is called once per source pixel when a chunk is decoded, before samples are scaled to 8 bits, and the result is kept in `ChunkData::nodata_mask`.
 
-When a sampled pixel matches nodata:
+When a sampled pixel is nodata:
 
 - it is excluded from nearest/bilinear candidate sets
 - if no valid sample remains, output becomes transparent `[0,0,0,0]`

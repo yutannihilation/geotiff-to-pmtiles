@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek};
 
 use tiff::ColorType;
-use tiff::decoder::{Decoder, DecodingResult, ifd};
+use tiff::decoder::{Decoder, ifd};
 use tiff::tags::Tag;
 
 use super::cache::{ChunkData, ChunkKey};
@@ -67,62 +67,6 @@ impl ChunkLayout {
 
         (w, h)
     }
-}
-
-/// Convert a `tiff::decoder::DecodingResult` to `Vec<u8>`.
-///
-/// For U8 data this is a passthrough. For wider/signed/float types, a two-pass
-/// min/max normalization maps the actual data range to [0, 255].
-pub(crate) fn normalize_decoding_result(result: DecodingResult) -> Vec<u8> {
-    match result {
-        DecodingResult::U8(v) => v,
-        DecodingResult::U16(v) => normalize_slice(&v, |x| *x as f64),
-        DecodingResult::U32(v) => normalize_slice(&v, |x| *x as f64),
-        DecodingResult::U64(v) => normalize_slice(&v, |x| *x as f64),
-        DecodingResult::I8(v) => normalize_slice(&v, |x| *x as f64),
-        DecodingResult::I16(v) => normalize_slice(&v, |x| *x as f64),
-        DecodingResult::I32(v) => normalize_slice(&v, |x| *x as f64),
-        DecodingResult::I64(v) => normalize_slice(&v, |x| *x as f64),
-        DecodingResult::F32(v) => normalize_slice(&v, |x| *x as f64),
-        DecodingResult::F16(v) => normalize_slice(&v, |x| f64::from(f32::from(*x))),
-        DecodingResult::F64(v) => normalize_slice(&v, |x| *x),
-    }
-}
-
-/// Two-pass min/max normalization to [0, 255].
-fn normalize_slice<T>(data: &[T], to_f64: impl Fn(&T) -> f64) -> Vec<u8> {
-    if data.is_empty() {
-        return Vec::new();
-    }
-
-    // Pass 1: find actual data range
-    let mut min = f64::INFINITY;
-    let mut max = f64::NEG_INFINITY;
-    for v in data {
-        let n = to_f64(v);
-        if n.is_finite() {
-            min = min.min(n);
-            max = max.max(n);
-        }
-    }
-
-    let range = if min.is_finite() && max.is_finite() {
-        max - min
-    } else {
-        0.0
-    };
-
-    if range.abs() < f64::EPSILON {
-        return vec![0; data.len()];
-    }
-
-    // Pass 2: normalize
-    data.iter()
-        .map(|v| {
-            let t = ((to_f64(v) - min) / range).clamp(0.0, 1.0);
-            (t * 255.0).round() as u8
-        })
-        .collect()
 }
 
 /// Return an error if the image is YCbCr of a kind that [`ycbcr_to_rgb()`] can't convert.
@@ -223,11 +167,15 @@ impl ChunkedTiffSampler {
     }
 }
 
+/// `None` if the pixel is nodata or outside of the chunk.
 fn pixel_from_chunk(chunk: &ChunkData, lx: usize, ly: usize) -> Option<[u8; 4]> {
     if lx >= chunk.width || ly >= chunk.height {
         return None;
     }
     let pixel_index = ly * chunk.width + lx;
+    if chunk.nodata_mask.get(pixel_index) == Some(&true) {
+        return None;
+    }
     let base = pixel_index.saturating_mul(chunk.stride);
     if base >= chunk.data.len() {
         return None;
@@ -259,7 +207,7 @@ fn pixel_from_chunk(chunk: &ChunkData, lx: usize, ly: usize) -> Option<[u8; 4]> 
 }
 
 impl SourceSampler {
-    /// Sample a pixel using pre-loaded chunk data from the batch map.
+    /// Sample a pixel using pre-loaded chunk data from the batch map. `None` if it is nodata.
     pub(super) fn sample_pixel_opt(
         &mut self,
         source_idx: usize,
@@ -282,7 +230,7 @@ impl SourceSampler {
     /// Call `f(xi, pixel)` for every in-bounds pixel of row `yi` with `x_start <= xi <= x_end`.
     ///
     /// Looks up each chunk once per row segment instead of once per pixel.
-    /// Out-of-bounds pixels and pixels of chunks missing from `chunk_map` are skipped.
+    /// Nodata, out-of-bounds pixels and pixels of chunks missing from `chunk_map` are skipped.
     pub(super) fn for_each_pixel_in_row(
         &self,
         source_idx: usize,

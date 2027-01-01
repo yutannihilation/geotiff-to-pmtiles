@@ -226,18 +226,15 @@ impl GeoTransform {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum NoDataSpec {
-    Gray(u8),
-    Rgb(u8, u8, u8),
-}
+/// Values of a nodata pixel in RGB, as they are in the input file. Gray is R = G = B.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NoDataSpec(pub(crate) [f64; 3]);
 
-impl NoDataSpec {
-    pub(crate) fn is_nodata(self, rgba: [u8; 4]) -> bool {
-        match self {
-            NoDataSpec::Gray(v) => rgba[0] == v && rgba[1] == v && rgba[2] == v,
-            NoDataSpec::Rgb(r, g, b) => rgba[0] == r && rgba[1] == g && rgba[2] == b,
-        }
+impl PartialEq for NoDataSpec {
+    /// Unlike for floats, NaN is equal to NaN.
+    fn eq(&self, other: &Self) -> bool {
+        let is_same = |(a, b): (&f64, &f64)| a == b || (a.is_nan() && b.is_nan());
+        self.0.iter().zip(&other.0).all(is_same)
     }
 }
 
@@ -704,14 +701,6 @@ mod tests {
             scale_y: 1.0,
         };
         assert!(t.invert().is_err());
-    }
-
-    #[test]
-    fn nodata_detection_matches_gray_and_rgb() {
-        assert!(NoDataSpec::Gray(7).is_nodata([7, 7, 7, 255]));
-        assert!(!NoDataSpec::Gray(7).is_nodata([7, 8, 7, 255]));
-        assert!(NoDataSpec::Rgb(1, 2, 3).is_nodata([1, 2, 3, 0]));
-        assert!(!NoDataSpec::Rgb(1, 2, 3).is_nodata([1, 2, 4, 0]));
     }
 
     #[test]
