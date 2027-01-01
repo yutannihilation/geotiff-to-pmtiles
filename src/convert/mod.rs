@@ -4,7 +4,7 @@ mod render;
 mod samples;
 mod source;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -22,7 +22,7 @@ use crate::resample::{
     tile_mapping_in_georef_raster, web_mercator_to_lonlat, webmerc_to_tile, zoom_for_tile_size,
 };
 
-use self::cache::{ChunkData, ChunkKey};
+use self::cache::{ChunkKey, ChunkMap};
 use self::decoders::{DecoderPool, SourceDecoder};
 use self::render::{render_tile_chunked, source_margin};
 pub use self::samples::ValueRange;
@@ -234,17 +234,17 @@ fn compute_chunk_requirements(
 /// no longer needed are dropped first, so that both batches are never in memory at once.
 fn read_chunks(
     needed_chunks: &HashSet<ChunkKey>,
-    previous: HashMap<ChunkKey, ChunkData>,
+    previous: ChunkMap,
     decoders: &DecoderPool,
     sources: &[SourceFile],
     conversion: &SampleConversion,
-) -> Result<HashMap<ChunkKey, ChunkData>, Box<dyn std::error::Error>> {
+) -> Result<ChunkMap, Box<dyn std::error::Error>> {
     let mut chunk_map = previous;
-    chunk_map.retain(|key, _| needed_chunks.contains(key));
+    chunk_map.retain(|key| needed_chunks.contains(key));
 
     let mut missing: Vec<ChunkKey> = needed_chunks
         .iter()
-        .filter(|key| !chunk_map.contains_key(key))
+        .filter(|key| chunk_map.get(key).is_none())
         .copied()
         .collect();
     missing.sort_unstable_by_key(|key| (key.source_idx, key.chunk_idx));
@@ -471,12 +471,29 @@ pub fn convert(
         TileFormat::Avif => Some(crate::resample::make_avif_encoder(avif_speed, avif_quality)),
         _ => None,
     };
+    let encode_tile = |rgba: &[u8]| match tile_format {
+        TileFormat::Avif => crate::resample::encode_avif(
+            avif_encoder.as_ref().expect("avif_encoder must be set"),
+            rgba,
+        ),
+        TileFormat::Png => {
+            let compression = match png_compression {
+                PngCompression::Fast => png::Compression::Fast,
+                PngCompression::Balanced => png::Compression::Balanced,
+                PngCompression::High => png::Compression::High,
+            };
+            crate::resample::encode_png(rgba, compression)
+        }
+        TileFormat::WebpLossless => crate::resample::encode_webp(rgba, None),
+        TileFormat::WebpLossy => crate::resample::encode_webp(rgba, Some(webp_quality)),
+    };
     let (encoded_tx, encoded_rx) = mpsc::channel::<(usize, Result<Option<Vec<u8>>, String>)>();
     let mut next_to_write = 0usize;
     let mut ready_by_write_idx = vec![None::<Option<Vec<u8>>>; total_tiles];
     let mut render_error: Option<String> = None;
     let mut reported_bucket = 0usize;
-    let mut chunk_map = HashMap::new();
+    let mut chunk_map = ChunkMap::default();
+    let samplers = make_samplers(&source_specs);
 
     for batch in render_jobs.chunks(BATCH_SIZE) {
         // Phase 1: Compute chunk requirements for all tiles in this batch (rayon).
@@ -510,41 +527,14 @@ pub fn convert(
         batch_selections
             .par_iter()
             .map_init(
-                || {
-                    (
-                        make_samplers(&source_specs),
-                        Vec::with_capacity(TILE_SIZE * TILE_SIZE * 4),
-                    )
-                },
-                |(sources, rgba_buf), (job, selected)| {
-                    render_tile_chunked(sources, selected, resampling, &chunk_map, rgba_buf);
-                    let encode = || -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
-                        if rgba_buf.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
-                            return Ok(None);
-                        }
-                        let encoded = match tile_format {
-                            TileFormat::Avif => crate::resample::encode_avif(
-                                avif_encoder.as_ref().expect("avif_encoder must be set"),
-                                rgba_buf,
-                            )?,
-                            TileFormat::Png => {
-                                let compression = match png_compression {
-                                    PngCompression::Fast => png::Compression::Fast,
-                                    PngCompression::Balanced => png::Compression::Balanced,
-                                    PngCompression::High => png::Compression::High,
-                                };
-                                crate::resample::encode_png(rgba_buf, compression)?
-                            }
-                            TileFormat::WebpLossless => {
-                                crate::resample::encode_webp(rgba_buf, None)?
-                            }
-                            TileFormat::WebpLossy => {
-                                crate::resample::encode_webp(rgba_buf, Some(webp_quality))?
-                            }
-                        };
-                        Ok(Some(encoded))
+                || Vec::with_capacity(TILE_SIZE * TILE_SIZE * 4),
+                |rgba_buf, (job, selected)| {
+                    render_tile_chunked(&samplers, selected, resampling, &chunk_map, rgba_buf);
+                    let result = if rgba_buf.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+                        Ok(None)
+                    } else {
+                        encode_tile(rgba_buf).map(Some).map_err(|e| e.to_string())
                     };
-                    let result = encode().map_err(|e| e.to_string());
 
                     let _ = tx.send((job.write_idx, result));
                 },
@@ -669,6 +659,7 @@ fn read_source(decoder: &mut SourceDecoder) -> Result<SourceFile, Box<dyn std::e
 
 #[cfg(test)]
 mod tests {
+    use super::cache::ChunkData;
     use super::render::pixel_center;
     use super::source::TAG_YCBCR_COEFFICIENTS;
     use super::*;
@@ -858,8 +849,14 @@ mod tests {
         let parts = source_parts(std::slice::from_ref(&spec)).unwrap();
         let (chunks, selected) =
             compute_chunk_requirements(tile, std::slice::from_ref(&spec), &parts, resampling);
-        let chunk_map =
-            read_chunks(&chunks, HashMap::new(), &decoders, &sources, &U8_CONVERSION).unwrap();
+        let chunk_map = read_chunks(
+            &chunks,
+            ChunkMap::default(),
+            &decoders,
+            &sources,
+            &U8_CONVERSION,
+        )
+        .unwrap();
         std::fs::remove_file(path).unwrap();
         let mut out = Vec::new();
         render_tile_chunked(
@@ -1099,9 +1096,17 @@ mod tests {
         let (decoders, sources) = open_sources(vec![path]).unwrap();
         let keys: Vec<_> = all_chunk_keys(&sources[0].layout).collect();
         let needed = keys.iter().copied().collect();
-        let mut chunks =
-            read_chunks(&needed, HashMap::new(), &decoders, &sources, &U8_CONVERSION).unwrap();
-        keys.iter().map(|k| chunks.remove(k).unwrap()).collect()
+        let chunks = read_chunks(
+            &needed,
+            ChunkMap::default(),
+            &decoders,
+            &sources,
+            &U8_CONVERSION,
+        )
+        .unwrap();
+        keys.iter()
+            .map(|key| chunks.get(key).unwrap().clone())
+            .collect()
     }
 
     #[test]
@@ -1131,12 +1136,26 @@ mod tests {
             .collect();
         assert_eq!(needed.len(), 2 * (160 - 23));
 
-        let chunks =
-            read_chunks(&needed, HashMap::new(), &decoders, &sources, &U8_CONVERSION).unwrap();
-        assert_eq!(chunks.len(), needed.len());
-        for key in &needed {
-            let expected = [key.chunk_idx as u8, 0, key.source_idx as u8 * 100].repeat(3);
-            assert_eq!(chunks[key].data, expected, "{key:?}");
+        let chunks = read_chunks(
+            &needed,
+            ChunkMap::default(),
+            &decoders,
+            &sources,
+            &U8_CONVERSION,
+        )
+        .unwrap();
+        for source_idx in 0..2 {
+            for chunk_idx in 0..160 {
+                let key = ChunkKey {
+                    source_idx,
+                    chunk_idx,
+                };
+                let expected = needed
+                    .contains(&key)
+                    .then(|| [chunk_idx as u8, 0, source_idx as u8 * 100].repeat(3));
+                let data = chunks.get(&key).map(|chunk| chunk.data.clone());
+                assert_eq!(data, expected, "{key:?}");
+            }
         }
     }
 
@@ -1159,7 +1178,6 @@ mod tests {
         let previous = [0, 1].map(|chunk_idx| {
             let chunk = ChunkData {
                 width: 1,
-                height: 1,
                 stride: 3,
                 data: vec![200; 3],
                 nodata_mask: Vec::new(),
@@ -1168,17 +1186,13 @@ mod tests {
         });
         let needed = HashSet::from([key(1), key(2)]);
 
-        let chunks = read_chunks(
-            &needed,
-            previous.into(),
-            &decoders,
-            &sources,
-            &U8_CONVERSION,
-        )
-        .unwrap();
-        assert_eq!(chunks.len(), 2);
-        assert_eq!(chunks[&key(1)].data, [200; 3]);
-        assert_eq!(chunks[&key(2)].data, [2; 3]);
+        let mut chunk_map = ChunkMap::default();
+        chunk_map.extend(previous);
+        let chunks = read_chunks(&needed, chunk_map, &decoders, &sources, &U8_CONVERSION).unwrap();
+        let data = |chunk_idx| chunks.get(&key(chunk_idx)).map(|chunk| &chunk.data[..]);
+        assert_eq!(data(0), None);
+        assert_eq!(data(1), Some(&[200; 3][..]));
+        assert_eq!(data(2), Some(&[2; 3][..]));
     }
 
     #[test]
@@ -1195,10 +1209,16 @@ mod tests {
         let needed = all_chunk_keys(&sources[0].layout).collect();
         std::fs::write(&raster.0, []).unwrap();
 
-        let err = read_chunks(&needed, HashMap::new(), &decoders, &sources, &U8_CONVERSION)
-            .err()
-            .unwrap()
-            .to_string();
+        let err = read_chunks(
+            &needed,
+            ChunkMap::default(),
+            &decoders,
+            &sources,
+            &U8_CONVERSION,
+        )
+        .err()
+        .unwrap()
+        .to_string();
         assert!(err.starts_with(&raster.0.display().to_string()), "{err}");
     }
 
@@ -1223,7 +1243,7 @@ mod tests {
         assert_eq!(chunks.len(), expected.len());
         for (i, (chunk, expected)) in chunks.iter().zip(expected).enumerate() {
             assert_eq!(chunk.width, if i % 2 == 0 { 16 } else { 8 });
-            assert_eq!((chunk.height, chunk.stride), (16, 3));
+            assert_eq!((chunk.data.len() / chunk.width, chunk.stride), (16 * 3, 3));
             for px in chunk.data.as_chunks::<3>().0 {
                 let is_close = px.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2);
                 assert!(is_close, "tile {i}: {px:?} != {expected:?}");
@@ -1314,8 +1334,14 @@ mod tests {
             if all_chunks {
                 chunks = all_chunk_keys(&sources[0].layout).collect();
             }
-            let chunk_map =
-                read_chunks(&chunks, HashMap::new(), &decoders, &sources, &U8_CONVERSION).unwrap();
+            let chunk_map = read_chunks(
+                &chunks,
+                ChunkMap::default(),
+                &decoders,
+                &sources,
+                &U8_CONVERSION,
+            )
+            .unwrap();
             let samplers = make_samplers(&specs);
             let mut out = Vec::new();
             render_tile_chunked(&samplers, &selected, resampling, &chunk_map, &mut out);

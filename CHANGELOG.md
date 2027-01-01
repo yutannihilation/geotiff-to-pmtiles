@@ -25,6 +25,7 @@
 ### Performance improvements
 
 - TIFF chunks are now decoded in parallel, which makes the conversion of compressed files faster. Chunks that are needed again shortly after are no longer decoded again. ([#69](https://github.com/yutannihilation/geotiff-to-pmtiles/issues/69))
+- All resampling methods are faster. In particular, `average` and `bilinear` take about half the time to render tiles. ([#70](https://github.com/yutannihilation/geotiff-to-pmtiles/issues/70))
 
 ### Bug fixes
 

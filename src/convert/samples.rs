@@ -238,19 +238,10 @@ fn is_same_nodata(a: NoDataSpec, b: NoDataSpec, sample_type: DecodingSampleType)
 }
 
 /// RGB of a pixel. Gray is R = G = B.
-pub(super) fn color<T: Copy>(px: &[T]) -> [T; 3] {
+fn color<T: Copy>(px: &[T]) -> [T; 3] {
     match px[..] {
         [r, g, b, ..] => [r, g, b],
         _ => [px[0]; 3],
-    }
-}
-
-/// The band that is alpha in 8-bit chunks.
-pub(super) fn alpha_band(stride: usize) -> Option<usize> {
-    match stride {
-        0 | 1 | 3 => None,
-        2 => Some(1),
-        _ => Some(3),
     }
 }
 
@@ -435,8 +426,8 @@ pub(super) fn convert_chunk(
             if format.is_ycbcr {
                 ycbcr_to_rgb(&mut data);
             }
-            let mut pixels = Pixels::new(&data, size, None);
-            pixels.alpha = alpha_band(pixels.stride);
+            // Alpha doesn't matter for nodata.
+            let pixels = Pixels::new(&data, size, None);
             let mask = nodata_mask(pixels, format.nodata(conversion.nodata));
             (pixels.stride, data, mask)
         }
@@ -448,7 +439,6 @@ pub(super) fn convert_chunk(
     };
     ChunkData {
         width: size.0,
-        height: size.1,
         stride,
         data,
         nodata_mask,
