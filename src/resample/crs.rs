@@ -1,7 +1,7 @@
 //! Source CRS: resolves EPSG codes and PROJ strings, and transforms coordinates
 //! to and from Web Mercator.
 
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::LazyLock;
 
 use epsg_utils::crs::{AuthorityId, Crs as CrsDefinition, Datum, SingleCrs};
@@ -11,7 +11,7 @@ use super::datum_shifts::{DATUM_SHIFTS, DatumShift};
 use super::wgs84_datums::WGS84_EQUIVALENT_DATUMS;
 
 /// Radius of the Web Mercator sphere in metres.
-const EARTH_RADIUS: f64 = 6378137.0;
+pub(crate) const EARTH_RADIUS: f64 = 6378137.0;
 
 /// The same as [`WGS84`], for CRSs with `+nadgrids=@null` (e.g. EPSG:3857). proj4rs
 /// skips the datum step only if both sides are written in the same way, and that
@@ -35,6 +35,7 @@ pub(crate) struct Crs {
     proj: Proj,
     /// WGS 84 longitude/latitude to transform `proj` from and to.
     wgs84: &'static Proj,
+    wraps_longitudes: bool,
     approximate_shift: Option<ApproximateShift>,
 }
 
@@ -159,21 +160,26 @@ impl Crs {
             )
             .into());
         }
+        let null_grid = proj_string
+            .split_whitespace()
+            .any(|param| param == "+nadgrids=@null");
+        let wgs84: &'static Proj = if null_grid { &WGS84_NULL_GRID } else { &WGS84 };
+        let mut wraps_longitudes = !proj.is_latlong();
         // The edges of these projections are ±180°. Do not wrap coordinates beyond them.
         if matches!(proj.projname(), "merc" | "webmerc" | "eqc" | "cea" | "mill")
             && proj.longitude_of_origin() == 0.0
             && proj.from_greenwich() == 0.0
         {
             proj = parse(&format!("{proj_string} +over"))?;
+            // A datum shift wraps longitudes in spite of +over
+            let (x, _) = transform(wgs84, &proj, 1.5 * PI, 0.0)?;
+            wraps_longitudes = x < 0.0;
         }
-        let null_grid = proj_string
-            .split_whitespace()
-            .any(|param| param == "+nadgrids=@null");
-        let wgs84 = if null_grid { &WGS84_NULL_GRID } else { &WGS84 };
         Ok(Self {
             name,
             proj,
             wgs84,
+            wraps_longitudes,
             approximate_shift: None,
         })
     }
@@ -181,6 +187,15 @@ impl Crs {
     /// The EPSG code or PROJ string this was created from.
     pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Whether longitudes that differ by 360° have the same coordinates.
+    ///
+    /// This is the case for most projected CRSs, and [`Self::to_web_mercator`] returns
+    /// longitudes within ±180° for them. Otherwise, longitudes beyond ±180° have
+    /// coordinates of their own, e.g. 190° in EPSG:4326.
+    pub(crate) fn wraps_longitudes(&self) -> bool {
+        self.wraps_longitudes
     }
 
     /// A message to show to the user if an approximate datum shift is used.
@@ -631,6 +646,30 @@ mod tests {
         let (x, y) = crs.to_web_mercator(0.0, 0.0).unwrap();
         let (lon, _) = web_mercator_to_lonlat(x, y);
         assert!((lon - 179.0).abs() < 1e-6, "{lon}");
+    }
+
+    #[test]
+    fn longitudes_wrap_except_in_degrees_and_with_edges_at_the_antimeridian() {
+        for (def, wraps) in [
+            ("EPSG:4326", false),
+            ("EPSG:4301", false),
+            ("EPSG:3857", false),
+            ("EPSG:3395", false),
+            ("EPSG:6933", false),
+            ("EPSG:3832", true),
+            ("EPSG:32601", true),
+            ("EPSG:3031", true),
+            // A datum shift wraps longitudes
+            ("+proj=merc +ellps=bessel +towgs84=-146,507,680", true),
+        ] {
+            let crs = Crs::parse(def).unwrap();
+            assert_eq!(crs.wraps_longitudes(), wraps, "{def}");
+            let x = |lon: f64| {
+                let x = lon / 180.0 * EDGE;
+                crs.web_mercator_to_crs(x, EDGE / 2.0).unwrap().0
+            };
+            assert_eq!((x(-170.0) - x(190.0)).abs() < 1e-3, wraps, "{def}");
+        }
     }
 
     #[test]

@@ -29,7 +29,7 @@ Run `cargo fmt`, `cargo clippy -- -D warnings`, and `cargo test` before opening 
 **Pipeline** (see `docs/ALGORITHMS.md` for details):
 1. CLI parsing (`src/cli.rs`) → expand globs (`src/resample/inputs.rs`)
 2. Load metadata + georeferencing for each source (`src/resample/georef.rs`)
-3. Reproject source corners to Web Mercator (EPSG:3857) (`src/resample/crs.rs`)
+3. Reproject source edges to Web Mercator (EPSG:3857) (`src/resample/crs.rs`)
 4. Compute tile coverage and zoom levels (`src/resample/types.rs`)
 5. Parallel tile rendering with rayon (`src/convert/mod.rs`)
 6. Encode tiles to AVIF or PNG (`src/resample/render.rs`) → write PMTiles

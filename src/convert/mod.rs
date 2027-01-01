@@ -15,10 +15,10 @@ use tiff::decoder::Decoder;
 
 use crate::cli::{PngCompression, Resampling, TileFormat};
 use crate::resample::{
-    Bounds, Georef, MAX_REPROJECTION_ERROR_PX, NoDataSpec, SourceMetadata,
-    TAG_PLANAR_CONFIGURATION, TILE_SIZE, TileBounds, TileMapping, WORLD_WIDTH, parse_nodata,
-    smallest_arc, source_corners_merc_georef, tile_bounds_webmerc, tile_mapping_in_georef_raster,
-    web_mercator_to_lonlat, webmerc_to_tile, zoom_for_tile_size,
+    Bounds, Georef, MAX_REPROJECTION_ERROR_PX, NoDataSpec, ORIGIN_SHIFT, SourceMetadata,
+    TAG_PLANAR_CONFIGURATION, TILE_SIZE, TileBounds, TileMapping, nearest_x, parse_nodata,
+    pixel_width_merc, smallest_arc, source_bounds_merc, tile_bounds_webmerc,
+    tile_mapping_in_georef_raster, web_mercator_to_lonlat, webmerc_to_tile, zoom_for_tile_size,
 };
 
 use self::cache::{ChunkData, ChunkKey};
@@ -74,7 +74,8 @@ impl SourceSpec {
 struct SourcePart {
     source_idx: usize,
     /// From the world of the tiles to the coordinates of the source: a multiple of
-    /// [`WORLD_WIDTH`].
+    /// the width of the world. It is 0 if longitudes that differ by 360° have the same coordinates
+    /// in the CRS of the source.
     x_shift: f64,
     /// Bounds in the world of the tiles, in Web Mercator metres.
     bounds: Bounds,
@@ -155,7 +156,8 @@ fn tile_locality_key(z: u8, x: u32, y: u32, max_zoom: u8) -> u64 {
 /// Compute which TIFF chunks a tile needs from each source.
 ///
 /// A source is selected twice if the tile needs two parts of it, e.g. both ends of a
-/// raster from 0° to 360°.
+/// raster from 0° to 360° in degrees. In most projected CRSs, a single mapping reaches all
+/// parts, because longitudes that differ by 360° have the same coordinates.
 fn compute_chunk_requirements(
     tile: (u8, u32, u32),
     source_specs: &[SourceSpec],
@@ -167,10 +169,17 @@ fn compute_chunk_requirements(
     let mut needed_chunks = HashSet::new();
     let mut selected_sources = Vec::new();
 
-    for part in source_parts.iter().filter(|part| part.reaches(&bounds)) {
-        let source_idx = part.source_idx;
+    // Parts with the same shift share a mapping. They are next to each other.
+    let mut reached: Vec<_> = source_parts
+        .iter()
+        .filter(|part| part.reaches(&bounds))
+        .map(|part| (part.source_idx, part.x_shift))
+        .collect();
+    reached.dedup();
+
+    for (source_idx, x_shift) in reached {
         let spec = &source_specs[source_idx];
-        let bounds = bounds.shifted_x(part.x_shift);
+        let bounds = bounds.shifted_x(x_shift);
         let mapping =
             match tile_mapping_in_georef_raster(&spec.georef, &bounds, MAX_REPROJECTION_ERROR_PX) {
                 Ok(m) => m,
@@ -291,15 +300,25 @@ fn make_samplers(source_specs: &[SourceSpec]) -> Vec<SourceSampler> {
 fn source_parts(sources: &[SourceSpec]) -> Result<Vec<SourcePart>, Box<dyn std::error::Error>> {
     let mut parts = Vec::with_capacity(sources.len());
     for (source_idx, source) in sources.iter().enumerate() {
-        let corners = source_corners_merc_georef(&source.georef, source.width, source.height)?;
-        let [ul, ur, _, ll] = corners;
-        // A step to the next row also moves along x if the raster is rotated.
-        let pixel_width =
-            (ur.x - ul.x).abs() / source.width as f64 + (ll.x - ul.x).abs() / source.height as f64;
-        let bounds = Bounds::of_points(corners);
-        parts.extend(SourcePart::split(source_idx, bounds, pixel_width));
+        let bounds = source_bounds_merc(&source.georef, source.width, source.height)?;
+        let pixel_width = pixel_width_merc(&source.georef, source.width, source.height)?;
+        let wraps = source.georef.source_crs.wraps_longitudes();
+        parts.extend(
+            SourcePart::split(source_idx, bounds, pixel_width).map(|part| SourcePart {
+                x_shift: if wraps { 0.0 } else { part.x_shift },
+                ..part
+            }),
+        );
     }
     Ok(parts)
+}
+
+/// Zoom level at which one tile is large enough for the extent of the sources.
+///
+/// `y` can be far outside of the world near the poles, where there are no tiles.
+fn base_zoom(width: f64, min_y: f64, max_y: f64) -> u8 {
+    let clamp = |y: f64| y.clamp(-ORIGIN_SHIFT, ORIGIN_SHIFT);
+    zoom_for_tile_size(width.max(clamp(max_y) - clamp(min_y)))
 }
 
 pub fn convert(
@@ -387,7 +406,7 @@ pub fn convert(
     // Unlike the bounds, this can cross the antimeridian.
     let (west, east) = smallest_arc(source_parts.iter().map(|part| part.bounds));
 
-    let auto_min_zoom = zoom_for_tile_size((east - west).max(bounds.max_y - bounds.min_y));
+    let auto_min_zoom = base_zoom(east - west, bounds.min_y, bounds.max_y);
     let min_zoom = min_zoom_opt.unwrap_or(auto_min_zoom);
     if min_zoom > 31 {
         return Err(format!("min_zoom must be <= 31, got {min_zoom}").into());
@@ -404,8 +423,7 @@ pub fn convert(
     let (max_lon, max_lat) = web_mercator_to_lonlat(bounds.max_x, bounds.max_y);
 
     let center_x = (west + east) / 2.0;
-    let center_x = center_x - WORLD_WIDTH * (center_x / WORLD_WIDTH).round();
-    let (center_lon, _) = web_mercator_to_lonlat(center_x, 0.0);
+    let (center_lon, _) = web_mercator_to_lonlat(nearest_x(center_x, 0.0), 0.0);
     let center_lat = (min_lat + max_lat) / 2.0;
 
     let pmtiles_tile_type = match tile_format {
@@ -716,19 +734,29 @@ mod tests {
     use super::render::pixel_step_denom;
     use super::source::TAG_YCBCR_COEFFICIENTS;
     use super::*;
-    use crate::resample::{Crs, GeoTransform};
+    use crate::resample::{Crs, GeoTransform, Pt, WORLD_WIDTH};
     use tiff::encoder::{Rational, TiffEncoder, colortype};
     use tiff::tags::Tag;
 
+    /// 1° of longitude in Web Mercator metres.
+    const DEGREE: f64 = WORLD_WIDTH / 360.0;
+
     /// Bounds in Web Mercator between two longitudes.
     fn lon_bounds(west: f64, east: f64) -> Bounds {
-        let x = |lon: f64| lon / 360.0 * WORLD_WIDTH;
         Bounds {
-            min_x: x(west),
+            min_x: west * DEGREE,
             min_y: -1.0,
-            max_x: x(east),
+            max_x: east * DEGREE,
             max_y: 1.0,
         }
+    }
+
+    #[test]
+    fn base_zoom_ignores_the_height_beyond_the_tiles() {
+        assert_eq!(base_zoom(20.0 * DEGREE, 0.0, 10.0 * DEGREE), 4);
+        assert_eq!(base_zoom(180.0 * DEGREE, 90.0 * DEGREE, 1e9), 1);
+        assert_eq!(base_zoom(90.0 * DEGREE, -1e9, -90.0 * DEGREE), 2);
+        assert_eq!(base_zoom(20.0 * DEGREE, -1e9, 1e9), 0);
     }
 
     /// Parts of a raster as `(offset, west, east)` in degrees.
@@ -859,35 +887,29 @@ mod tests {
         })
     }
 
-    /// Render a tile from a global raster of 36x17 pixels whose west edge is at `west`.
-    /// The color depends only on the position on the earth.
-    fn render_global_raster(west: i32, tile: (u8, u32, u32), resampling: Resampling) -> Vec<u8> {
-        let path = temp_tiff_path(&format!("global_{west}_{tile:?}_{resampling:?}"));
-        let (width, height) = (36, 17);
-        let data: Vec<u8> = (0..height)
-            .flat_map(|y| {
-                (0..width).flat_map(move |x| {
-                    let column = (x + west / 10).rem_euclid(width);
-                    [column as u8 * 7, y as u8 * 15, 100]
-                })
-            })
-            .collect();
+    /// Render a tile from an RGB raster.
+    fn render_raster(
+        name: &str,
+        georef: Georef,
+        (width, height): (usize, usize),
+        data: &[u8],
+        tile: (u8, u32, u32),
+        resampling: Resampling,
+    ) -> Vec<u8> {
+        let path = temp_tiff_path(&format!("{name}_{tile:?}_{resampling:?}"));
         TiffEncoder::new(File::create(&path).unwrap())
             .unwrap()
-            .write_image::<colortype::RGB8>(width as u32, height as u32, &data)
+            .write_image::<colortype::RGB8>(width as u32, height as u32, data)
             .unwrap();
         let (mut decoders, layouts) = open_sources(std::slice::from_ref(&path)).unwrap();
         std::fs::remove_file(path).unwrap();
 
-        let forward = GeoTransform::TiePointAndPixelScale {
-            raster_x: 0.0,
-            raster_y: 0.0,
-            model_x: west as f64,
-            model_y: 85.0,
-            scale_x: 10.0,
-            scale_y: 10.0,
+        let spec = SourceSpec {
+            width,
+            height,
+            georef,
+            layout: layouts[0].clone(),
         };
-        let spec = wgs84_source(forward, layouts[0].clone());
         let parts = source_parts(std::slice::from_ref(&spec)).unwrap();
         let (chunks, selected) =
             compute_chunk_requirements(tile, std::slice::from_ref(&spec), &parts, resampling);
@@ -903,6 +925,29 @@ mod tests {
         )
         .unwrap();
         out
+    }
+
+    /// Render a tile from a global raster of 36x17 pixels whose west edge is at `west`.
+    /// The color depends only on the position on the earth.
+    fn render_global_raster(west: i32, tile: (u8, u32, u32), resampling: Resampling) -> Vec<u8> {
+        let (width, height) = (36, 17);
+        let data: Vec<u8> = (0..height)
+            .flat_map(|y| {
+                (0..width).flat_map(move |x| {
+                    let column = (x + west / 10).rem_euclid(width);
+                    [column as u8 * 7, y as u8 * 15, 100]
+                })
+            })
+            .collect();
+        let georef = Georef::north_up("EPSG:4326", (west as f64, 85.0), (10.0, 10.0));
+        render_raster(
+            &format!("global_{west}"),
+            georef,
+            (width as usize, height as usize),
+            &data,
+            tile,
+            resampling,
+        )
     }
 
     #[test]
@@ -953,6 +998,126 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// Render tiles from a raster of 100x100 pixels in a projected CRS, and check the color
+    /// at each output pixel that is well inside of the raster or outside of it.
+    fn check_projected_raster(crs: &str, upper_left: Pt, scale: f64, tiles: &[(u8, u32, u32)]) {
+        let georef = || Georef::north_up(crs, (upper_left.x, upper_left.y), (scale, scale));
+        let data: Vec<u8> = (0..100)
+            .flat_map(|y| (0..100).flat_map(move |x| [x * 2, y * 2, 100]))
+            .collect();
+        let Georef {
+            source_crs,
+            forward,
+            ..
+        } = georef();
+        let inverse = forward.invert().unwrap();
+        tiles.par_iter().for_each(|&tile| {
+            let got = render_raster(
+                &crs.replace(':', "_"),
+                georef(),
+                (100, 100),
+                &data,
+                tile,
+                Resampling::Bilinear,
+            );
+            let bounds = tile_bounds_webmerc(tile.0, tile.1, tile.2);
+            let step = (bounds.ur.x - bounds.ul.x) / render::pixel_step_denom();
+            let mut compared = 0;
+            // Every 7th pixel is enough and faster.
+            for (i, got) in got.as_chunks::<4>().0.iter().enumerate().step_by(7) {
+                let (row, column) = (i / TILE_SIZE, i % TILE_SIZE);
+                let x = bounds.ul.x + column as f64 * step;
+                let y = bounds.ul.y - row as f64 * step;
+                let p = source_crs
+                    .web_mercator_to_crs(x, y)
+                    .map(|(x, y)| inverse.apply(Pt { x, y }))
+                    .map_or((f64::NAN, f64::NAN), |p| (p.x, p.y));
+                let is_within = |min, max| (min..max).contains(&p.0) && (min..max).contains(&p.1);
+                if is_within(2.0, 97.0) {
+                    compared += 1;
+                    let is_close = (f64::from(got[0]) - p.0 * 2.0).abs() <= 1.5
+                        && (f64::from(got[1]) - p.1 * 2.0).abs() <= 1.5;
+                    assert!(
+                        got[3] == 255 && is_close,
+                        "{crs} {tile:?} ({column}, {row}): {got:?}, expected {p:?}"
+                    );
+                } else if !is_within(-3.0, 102.0) {
+                    assert_eq!(got[3], 0, "{crs} {tile:?} ({column}, {row})");
+                }
+            }
+            assert!(compared > 20, "{crs} {tile:?}: {compared}");
+        });
+    }
+
+    #[test]
+    fn projected_rasters_are_rendered_on_both_sides_of_the_antimeridian() {
+        // 170° to 190° in Mercator with the central meridian at 150°
+        let upper_left = Pt {
+            x: 20.0 * DEGREE,
+            y: 10.0 * DEGREE,
+        };
+        check_projected_raster(
+            "EPSG:3832",
+            upper_left,
+            0.2 * DEGREE,
+            &[(0, 0, 0), (1, 0, 0), (1, 1, 0), (5, 0, 15), (5, 31, 15)],
+        );
+        // Around 180° at 60°N
+        for (crs, x) in [("EPSG:32660", 667_000.0), ("EPSG:32601", 333_000.0)] {
+            let upper_left = Pt {
+                x: x - 50_000.0,
+                y: 6_700_000.0,
+            };
+            check_projected_raster(
+                crs,
+                upper_left,
+                1000.0,
+                &[(4, 0, 4), (4, 15, 4), (8, 0, 74), (8, 255, 74)],
+            );
+        }
+        // Around the South Pole
+        let upper_left = Pt {
+            x: -3_000_000.0,
+            y: 3_000_000.0,
+        };
+        check_projected_raster(
+            "EPSG:3031",
+            upper_left,
+            60_000.0,
+            &[(0, 0, 0), (2, 0, 3), (2, 3, 3)],
+        );
+    }
+
+    #[test]
+    fn projected_raster_is_selected_once_if_a_tile_reaches_both_parts() {
+        let spec = |crs: &str, west: f64, scale: f64| SourceSpec {
+            width: 100,
+            height: 100,
+            georef: Georef::north_up(crs, (west, 50.0 * scale), (scale, scale)),
+            layout: ChunkLayout {
+                image_width: 100,
+                image_height: 100,
+                chunk_width: 100,
+                chunk_height: 100,
+                chunks_across: 1,
+                chunks_down: 1,
+                chunk_count: 1,
+            },
+        };
+        for (spec, expected) in [
+            (spec("EPSG:3832", 20.0 * DEGREE, 0.2 * DEGREE), 1),
+            (spec("EPSG:3857", 170.0 * DEGREE, 0.2 * DEGREE), 2),
+            (spec("EPSG:4326", 170.0, 0.2), 2),
+        ] {
+            let specs = [spec];
+            let parts = source_parts(&specs).unwrap();
+            assert_eq!(parts.len(), 2);
+            let (_, selected) =
+                compute_chunk_requirements((0, 0, 0), &specs, &parts, Resampling::Average);
+            assert_eq!(selected.len(), expected);
+        }
     }
 
     /// Write a 2x1 uncompressed YCbCr TIFF to a temporary file and pass its path to `f`.

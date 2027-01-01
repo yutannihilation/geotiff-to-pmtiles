@@ -1,7 +1,10 @@
 use tiff::decoder::Decoder;
 use tiff::tags::Tag;
 
-use super::{Crs, GeoTransform, Georef, Pt, TILE_SIZE, TileBounds, TileMapping};
+use super::{
+    Bounds, Crs, EARTH_RADIUS, GeoTransform, Georef, ORIGIN_SHIFT, Pt, TILE_SIZE, TileBounds,
+    TileMapping, WORLD_WIDTH, lerp, nearest_x,
+};
 
 // Well-known TIFF/GeoTIFF tag IDs not defined in the `tiff` crate.
 pub(crate) const TAG_PLANAR_CONFIGURATION: Tag = Tag::Unknown(284);
@@ -11,41 +14,148 @@ const TAG_MODEL_TRANSFORMATION: Tag = Tag::Unknown(34264);
 const TAG_GEO_KEY_DIRECTORY: Tag = Tag::Unknown(34735);
 const TAG_GDAL_NODATA: Tag = Tag::Unknown(42113);
 
-/// Corners of a raster in Web Mercator. They can be outside of the world, e.g. if the
-/// longitudes of the raster are from 0° to 360°.
-pub(crate) fn source_corners_merc_georef(
-    georef: &Georef,
-    width: usize,
-    height: usize,
-) -> Result<[Pt; 4], Box<dyn std::error::Error>> {
-    source_corners_merc_from_dims(georef, width, height)
-}
+/// Number of points per edge of a raster in [`source_bounds_merc`].
+const EDGE_STEPS: usize = 64;
 
-fn source_corners_merc_from_dims(
+/// How far inside of the edge [`source_bounds_merc`] follows it, as a fraction of the
+/// distance to the center.
+const EDGE_INSET: f64 = 1e-3;
+
+/// `y` in Web Mercator that is about 12 km from the pole. The longitude can be meaningless
+/// from there: at the pole itself, or where a datum shift moves it by a large angle.
+const NEAR_POLE_Y: f64 = 7.0 * EARTH_RADIUS;
+
+/// Bounds of a raster in Web Mercator. `x` can be outside
+/// of the world, e.g. if the longitudes of the raster are from 170° to 190°.
+///
+/// Most projected CRSs return longitudes within ±180°, which jump where the raster crosses
+/// the antimeridian. They are made continuous by following the edge of the raster, slightly
+/// inside of it: if a pole is on the edge, the longitude jumps by 180° there. If that
+/// is impossible because the raster contains a pole, or if it goes around the world, the
+/// bounds are the whole width of the world.
+pub(crate) fn source_bounds_merc(
     georef: &Georef,
     width: usize,
     height: usize,
-) -> Result<[Pt; 4], Box<dyn std::error::Error>> {
+) -> Result<Bounds, Box<dyn std::error::Error>> {
+    let crs = &georef.source_crs;
+    let wraps = crs.wraps_longitudes();
+    // Without wrapping, the edges are parallel to meridians and parallels, or the raster is
+    // rotated. The corners are the extremes in both cases.
+    let steps = if wraps { EDGE_STEPS } else { 1 };
     // Corner coordinates in raster pixel space, half a pixel away from the pixel centers.
     let (left, top) = (-0.5, -0.5);
-    let (right, bottom) = (width as f64 - 0.5, height as f64 - 0.5);
-    let corners_px = [
-        Pt { x: left, y: top },
-        Pt { x: right, y: top },
-        Pt {
-            x: right,
-            y: bottom,
-        },
-        Pt { x: left, y: bottom },
-    ];
-    let corners_src = corners_px.map(|p| georef.forward.apply(p));
-    // Reproject source CRS -> Web Mercator so tile covering math is done in one common space.
-    let mut out = [Pt { x: 0.0, y: 0.0 }; 4];
-    for (i, p) in corners_src.iter().enumerate() {
-        let (x, y) = georef.source_crs.to_web_mercator(p.x, p.y)?;
-        out[i] = Pt { x, y };
+    let (right, bottom) = (left + width as f64, top + height as f64);
+    let corners =
+        [(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x, y)| Pt { x, y });
+
+    let center = lerp(corners[0], corners[2], 0.5);
+    let inset = |p: Pt| lerp(p, center, EDGE_INSET);
+    let to_web_mercator = |p: Pt| {
+        let p = georef.forward.apply(p);
+        crs.to_web_mercator(p.x, p.y)
+    };
+
+    let mut bounds = Bounds::EMPTY;
+    // On the path inside of the edge
+    let mut first_and_last_x = None;
+    for (i, step) in (0..4).flat_map(|i| (0..steps).map(move |step| (i, step))) {
+        let t = step as f64 / steps as f64;
+        let p = lerp(corners[i], corners[(i + 1) % 4], t);
+        let (mut x, y) = match to_web_mercator(p) {
+            Ok(p) => p,
+            Err(e) if step == 0 => return Err(e),
+            Err(_) => continue,
+        };
+        if wraps {
+            let (inner_x, _) = to_web_mercator(inset(p)).unwrap_or((x, y));
+            let (first, last) = first_and_last_x.unwrap_or((inner_x, inner_x));
+            let inner_x = nearest_x(inner_x, last);
+            first_and_last_x = Some((first, inner_x));
+            x = if y.abs() > NEAR_POLE_Y {
+                inner_x
+            } else {
+                nearest_x(x, inner_x)
+            };
+        }
+        bounds = bounds.union(Bounds::of_points([Pt { x, y }]));
     }
-    Ok(out)
+    if !wraps {
+        return Ok(bounds);
+    }
+
+    let (first, last) = first_and_last_x.expect("the corners are on the path");
+    // Around a pole, the longitude doesn't come back to where it started.
+    let is_closed = (last - first).abs() < ORIGIN_SHIFT;
+    let mut all_longitudes = !is_closed || bounds.max_x - bounds.min_x >= WORLD_WIDTH;
+    for pole_y in [-f64::MAX, f64::MAX] {
+        if contains_pole(georef, pole_y, inset(corners[0]), inset(corners[2]))? {
+            all_longitudes = true;
+            let edge_y = ORIGIN_SHIFT.copysign(pole_y);
+            bounds.min_y = bounds.min_y.min(edge_y);
+            bounds.max_y = bounds.max_y.max(edge_y);
+        }
+    }
+    if all_longitudes {
+        bounds.min_x = -ORIGIN_SHIFT;
+        bounds.max_x = ORIGIN_SHIFT;
+    }
+    Ok(bounds)
+}
+
+/// Extent of a pixel along x in Web Mercator, at the center of a raster.
+pub(crate) fn pixel_width_merc(
+    georef: &Georef,
+    width: usize,
+    height: usize,
+) -> Result<f64, Box<dyn std::error::Error>> {
+    let crs = &georef.source_crs;
+    let (column, row) = ((width as f64 - 1.0) / 2.0, (height as f64 - 1.0) / 2.0);
+    let merc_x = |x, y| {
+        let p = georef.forward.apply(Pt { x, y });
+        crs.to_web_mercator(p.x, p.y).map(|(x, _)| x)
+    };
+    let center = merc_x(column, row)?;
+    let distance = |x| {
+        let x = if crs.wraps_longitudes() {
+            nearest_x(x, center)
+        } else {
+            x
+        };
+        (x - center).abs()
+    };
+    // A step to the next row also moves along x if the raster is rotated.
+    Ok(distance(merc_x(column + 1.0, row)?) + distance(merc_x(column, row + 1.0)?))
+}
+
+/// Whether the pole at `pole_y` in Web Mercator is inside of a rectangle in raster pixels.
+///
+/// This is false if the pole is a line in the projection. Such a raster has only the
+/// longitudes that its edge has.
+fn contains_pole(
+    georef: &Georef,
+    pole_y: f64,
+    upper_left: Pt,
+    lower_right: Pt,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    // In pixels
+    const TOLERANCE: f64 = 1e-3;
+    let inverse = georef.forward.invert()?;
+    let mut first = None;
+    for lon in [-90.0, 0.0, 120.0] {
+        let x = lon / 180.0 * ORIGIN_SHIFT;
+        let Ok((x, y)) = georef.source_crs.web_mercator_to_crs(x, pole_y) else {
+            return Ok(false);
+        };
+        let p = inverse.apply(Pt { x, y });
+        let first = *first.get_or_insert(p);
+        let is_inside = (upper_left.x..lower_right.x).contains(&p.x)
+            && (upper_left.y..lower_right.y).contains(&p.y);
+        if !is_inside || (p.x - first.x).hypot(p.y - first.y) > TOLERANCE {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Build the tile → source raster mapping for one output tile.
@@ -57,6 +167,9 @@ fn source_corners_merc_from_dims(
 /// points as needed to keep the interpolation error within `max_error_out_px`.
 ///
 /// Parts of the tile that the source CRS can't represent are left out.
+///
+/// `bounds` can be outside of the world only if the source CRS has coordinates there, i.e.
+/// not if [`Crs::wraps_longitudes`].
 pub(crate) fn tile_mapping_in_georef_raster(
     georef: &Georef,
     bounds: &TileBounds,
@@ -323,7 +436,7 @@ fn geokey_short(data: &[u16], target_key: u16) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resample::{tile_bounds_webmerc, webmerc_to_tile};
+    use crate::resample::{tile_bounds_webmerc, web_mercator_to_lonlat, webmerc_to_tile};
 
     fn wgs84_georef() -> Georef {
         Georef {
@@ -434,6 +547,181 @@ mod tests {
                 scale_x: 100.0,
                 scale_y: 100.0,
             },
+        }
+    }
+
+    /// Raster of 200x200 px whose upper-left and lower-right corners are at the given
+    /// coordinates, in km for a projected CRS.
+    fn georef_km(crs: &str, (left, top): (f64, f64), (right, bottom): (f64, f64)) -> Georef {
+        // 1000 m per km, 200 px
+        let scale = ((right - left) * 5.0, (top - bottom) * 5.0);
+        Georef::north_up(crs, (left * 1000.0, top * 1000.0), scale)
+    }
+
+    /// [`source_bounds_merc`] in degrees: west, south, east, north.
+    fn bounds_lonlat(georef: &Georef) -> [f64; 4] {
+        let bounds = source_bounds_merc(georef, 200, 200).unwrap();
+        let (west, south) = web_mercator_to_lonlat(bounds.min_x, bounds.min_y);
+        let (east, north) = web_mercator_to_lonlat(bounds.max_x, bounds.max_y);
+        [west, south, east, north]
+    }
+
+    /// Difference between longitudes that can be written in different ways, e.g. 190° and -170°.
+    fn longitude_difference(a: f64, b: f64) -> f64 {
+        ((a - b + 180.0).rem_euclid(360.0) - 180.0).abs()
+    }
+
+    #[test]
+    fn bounds_are_continuous_across_the_antimeridian() {
+        // x of a longitude in EPSG:3832 (Mercator, 150°E)
+        let x = |lon: f64| (lon - 150.0).to_radians() * EARTH_RADIUS / 1000.0;
+        let pdc = |west, east| georef_km("EPSG:3832", (x(west), 2000.0), (x(east), -2000.0));
+        for (name, georef, west, east) in [
+            ("3832", pdc(170.0, 190.0), 170.0, 190.0),
+            ("3832, east of it", pdc(185.0, 190.0), 185.0, 190.0),
+            ("3832, wider than 180°", pdc(-20.0, 320.0), -20.0, 320.0),
+            // Around the world. Half a pixel more must not matter.
+            ("3832, world", pdc(-30.0, 330.0), -30.0, 330.0),
+            ("3832, beyond", pdc(-30.9, 330.9), -180.0, 180.0),
+            // 200-400 km from the central meridian, 0-500 km north. Expected values are from PROJ.
+            (
+                "UTM 60",
+                georef_km("EPSG:32660", (700.0, 500.0), (900.0, 0.0)),
+                178.79705,
+                180.60345,
+            ),
+            (
+                "UTM 1",
+                georef_km("EPSG:32601", (100.0, 500.0), (300.0, 0.0)),
+                -180.60345,
+                -178.79705,
+            ),
+            // Polar, next to the pole
+            (
+                "3031",
+                georef_km("EPSG:3031", (-500.0, -100.0), (500.0, -1100.0)),
+                180.0 - 78.69007,
+                180.0 + 78.69007,
+            ),
+            // The pole is at a corner.
+            (
+                "3413",
+                georef_km("EPSG:3413", (-1000.0, 1000.0), (0.0, 0.0)),
+                -225.0,
+                -135.0,
+            ),
+        ] {
+            let [w, _, e, _] = bounds_lonlat(&georef);
+            assert!(
+                longitude_difference(w, west) < 1e-4 && (e - w - (east - west)).abs() < 1e-4,
+                "{name}: {w} to {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn pixel_width_is_not_affected_by_the_antimeridian() {
+        // 0.1° per pixel, centered on 180°
+        let x = |lon: f64| (lon - 150.0).to_radians() * EARTH_RADIUS / 1000.0;
+        let georef = georef_km("EPSG:3832", (x(170.0), 2000.0), (x(190.0), -2000.0));
+        let width = pixel_width_merc(&georef, 200, 200).unwrap();
+        assert!((width / WORLD_WIDTH * 360.0 - 0.1).abs() < 1e-9, "{width}");
+    }
+
+    #[test]
+    fn bounds_with_a_pole_on_the_edge_are_half_of_the_world() {
+        for crs in ["EPSG:3413", "EPSG:3031"] {
+            // In the middle of an edge, and elsewhere
+            for (a, b) in [(-1000.0, 1000.0), (-700.0, 1300.0)] {
+                for (upper_left, lower_right) in [
+                    ((a, 0.0), (b, -2000.0)),
+                    ((a, 2000.0), (b, 0.0)),
+                    ((0.0, b), (2000.0, a)),
+                    ((-2000.0, b), (0.0, a)),
+                ] {
+                    let georef = georef_km(crs, upper_left, lower_right);
+                    let [w, _, e, _] = bounds_lonlat(&georef);
+                    assert!(
+                        (e - w - 180.0).abs() < 1e-4,
+                        "{crs} {upper_left:?} {lower_right:?}: {w} to {e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_from_pole_to_pole_are_continuous_if_the_poles_are_lines() {
+        for (lon_0, shift) in [
+            (10.0, "+nadgrids=@null"),
+            (150.0, "+nadgrids=@null"),
+            (180.0, "+nadgrids=@null"),
+            (0.0, "+towgs84=-146,507,680"),
+            (150.0, "+towgs84=-146,507,680"),
+        ] {
+            let crs = format!("+proj=eqc +lon_0={lon_0} +R=6378137 {shift}");
+            let km = |degrees: f64| degrees.to_radians() * EARTH_RADIUS / 1000.0;
+            for (west, east) in [(-100.0, 100.0), (-170.0, -20.0), (-180.0, 180.0)] {
+                for (north, south) in [(90.0, -90.0), (90.0, 10.0), (-10.0, -90.0)] {
+                    let georef = georef_km(&crs, (km(west), km(north)), (km(east), km(south)));
+                    let [w, _, e, _] = bounds_lonlat(&georef);
+                    let name = format!("{crs} {west} to {east}, {north} to {south}");
+                    // A datum shift moves longitudes by several degrees near the poles.
+                    let tolerance = if shift.starts_with("+towgs84") {
+                        8.0
+                    } else {
+                        1e-4
+                    };
+                    assert!(
+                        (e - w - (east - west)).abs() < 2.0 * tolerance,
+                        "{name}: {w} to {e}"
+                    );
+                    if east - west < 360.0 {
+                        assert!(
+                            longitude_difference(w, west + lon_0) < tolerance,
+                            "{name}: {w} to {e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_include_the_middle_of_the_edges() {
+        // The top edge is closest to the pole in the middle. Expected values are from PROJ.
+        let georef = georef_km("EPSG:3413", (-500.0, -100.0), (500.0, -1100.0));
+        let [_, south, _, north] = bounds_lonlat(&georef);
+        assert!((north - 89.07689).abs() < 1e-4, "{north}");
+        assert!((south - 78.87943).abs() < 1e-4, "{south}");
+    }
+
+    #[test]
+    fn bounds_of_a_raster_around_a_pole_are_all_longitudes() {
+        for (crs, center, north) in [
+            ("EPSG:3031", (0.0, 0.0), false),
+            ("EPSG:3413", (0.0, 0.0), true),
+            // The pole is not in the center
+            ("EPSG:3413", (900.0, -950.0), true),
+            // 1 px from the edge
+            ("EPSG:3413", (990.0, 0.0), true),
+            // Lambert azimuthal equal-area
+            ("EPSG:3575", (0.0, 300.0), true),
+            // Lambert conic, which has a gap behind the pole
+            ("EPSG:3347", (6200.0, 5600.0), true),
+        ] {
+            let (x, y) = center;
+            let georef = georef_km(crs, (x - 1000.0, y + 1000.0), (x + 1000.0, y - 1000.0));
+            let [w, s, e, n] = bounds_lonlat(&georef);
+            assert!(
+                (w + 180.0).abs() < 1e-9 && (e - 180.0).abs() < 1e-9,
+                "{crs}"
+            );
+            let (pole, other) = if north { (n, s) } else { (-s, -n) };
+            assert!(
+                pole > 85.05 && (60.0..85.0).contains(&other),
+                "{crs}: {s} to {n}"
+            );
         }
     }
 

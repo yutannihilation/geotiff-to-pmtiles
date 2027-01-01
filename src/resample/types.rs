@@ -8,6 +8,11 @@ pub(crate) const ORIGIN_SHIFT: f64 = 20_037_508.342_789_244;
 /// Width of the world in Web Mercator metres.
 pub(crate) const WORLD_WIDTH: f64 = 2.0 * ORIGIN_SHIFT;
 
+/// The equivalent of a Web Mercator `x` nearest to `reference`.
+pub(crate) fn nearest_x(x: f64, reference: f64) -> f64 {
+    x + WORLD_WIDTH * ((reference - x) / WORLD_WIDTH).round()
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Pt {
     pub(crate) x: f64,
@@ -240,6 +245,29 @@ pub(crate) struct Georef {
     pub(crate) source_crs: Crs,
     /// Raster → source CRS. Pixel centers are at integer raster coordinates for all inputs.
     pub(crate) forward: GeoTransform,
+}
+
+#[cfg(test)]
+impl Georef {
+    /// Raster whose upper-left corner is at `upper_left`.
+    pub(crate) fn north_up(
+        crs: &str,
+        upper_left: (f64, f64),
+        (scale_x, scale_y): (f64, f64),
+    ) -> Self {
+        Self {
+            source_crs: Crs::parse(crs).unwrap(),
+            forward: GeoTransform::TiePointAndPixelScale {
+                raster_x: 0.0,
+                raster_y: 0.0,
+                model_x: upper_left.0,
+                model_y: upper_left.1,
+                scale_x,
+                scale_y,
+            }
+            .corner_to_center(),
+        }
+    }
 }
 
 pub(crate) struct SourceMetadata {
