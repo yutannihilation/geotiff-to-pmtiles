@@ -127,15 +127,23 @@ Nodata is matched once when a chunk is decoded, with the original samples before
 
 Matched nodata pixels are treated as transparent (`alpha=0`) and excluded from interpolation.
 
+## Bands
+
+When a chunk is decoded, only the bands that are rendered are kept:
+
+- Color: the first 3 bands that are not alpha are red, green and blue. If there are fewer than 3, the first one is gray.
+- Alpha: the first band that the file tags as alpha (`ExtraSamples`), wherever it is. Without one, the pixels are opaque, because the other bands can be anything, e.g. near infrared. If the tag is missing, there is no alpha, as in GDAL. The exception is RGB with a 4th band and no tag, which the `tiff` crate reads as RGBA.
+
+For RGB and CMYK with additional bands, the `tiff` crate returns only the first 3 to 5 bands, and undoes the predictor incorrectly. So such files are opened as if they were gray, for which it returns all bands.
+
 ## Scaling to 8 Bits
 
 Unsigned 8-bit samples are used as they are. Samples of all other types are scaled linearly to 0–255 when a chunk is decoded, and everything after that works on 8 bits.
 
 - There is only one range for all chunks, files and color bands. A range per chunk or file would be visible as seams, and a range per band would change the hue.
-- By default, it is the minimum and maximum of all files that are not 8-bit. They are decoded completely before rendering, in parallel. Nodata, infinity, fully transparent pixels, alpha and bands that are not rendered (the 5th and later ones, for example) don't count. Nothing is sampled, so the range is exact, unlike the one of `gdal_translate -scale`.
+- By default, it is the minimum and maximum of all files that are not 8-bit. They are decoded completely before rendering, in parallel. Nodata, infinity, fully transparent pixels, alpha and bands that are not rendered don't count. Nothing is sampled, so the range is exact, unlike the one of `gdal_translate -scale`.
 - `--range MIN,MAX` skips the scan. The result is the same as with `gdal_translate -ot Byte -scale MIN MAX 0 255`.
 - Alpha is scaled from 0 to the value that GDAL uses for opaque: the maximum for 8-bit and 16-bit types and 255 for larger integers. It is 1 for floats, and larger values are clamped.
-- The 2nd band of 2 or the 4th band is alpha only if the file says so (`ExtraSamples`); otherwise, the pixels are opaque. This applies to unsigned 8-bit samples, too. If the tag is missing, the band is not alpha, as in GDAL. The exception is RGB with a 4th band and no tag, which the `tiff` crate reads as RGBA.
 
 ## YCbCr Color
 

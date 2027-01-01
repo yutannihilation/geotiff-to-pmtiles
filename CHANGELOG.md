@@ -27,7 +27,11 @@
 - Inputs that are not 8-bit no longer have visible seams between TIFF tiles or strips, and between input files.
 - Nodata values that don't fit 8 bits (e.g. `-9999`, `65535` or `nan`) are now supported, and no longer affect the colors of other pixels. NaN is always transparent.
 - An alpha band that is not 8-bit is no longer scaled together with the colors.
-- In multi-band files, a band that is not tagged as alpha in `ExtraSamples` (e.g. near infrared) no longer makes pixels transparent. Previously, the 2nd of 2 bands or the 4th band was always used as alpha. This changes the output of such files, including those without the `ExtraSamples` tag. RGB files are not affected. CMYK files, whose colors are still not converted to RGB, are now opaque. If the band is alpha, tag it first, e.g. with `gdal_translate -colorinterp_4 alpha`.
+- The alpha band is now the one that is tagged as alpha in `ExtraSamples`. Previously, it was the 2nd of 2 bands or the 4th band, whatever it contained. This changes the output of multi-band files:
+  - A band that is not tagged as alpha (e.g. near infrared) no longer makes pixels transparent. This includes files without the `ExtraSamples` tag, except RGB with a 4th band. If such a band is alpha, tag it first, e.g. with `gdal_translate -colorinterp_4 alpha`.
+  - Alpha is no longer ignored if it is another band, e.g. the 5th one after red, green, blue and near infrared. It is no longer rendered as a color either.
+  - CMYK files, whose colors are still not converted to RGB, are now opaque unless they have an alpha band.
+- RGB files with additional bands (e.g. near infrared) that are compressed with a predictor (e.g. `PREDICTOR=2`) no longer have wrong colors.
 - PixelIsArea rasters, i.e. most GeoTIFFs, are no longer shifted by half a source pixel to the upper left (north-west). This changes the output of nearly all inputs. PixelIsPoint rasters and inputs georeferenced with a world file were already placed correctly.
 - `--resampling nearest` no longer leaves a transparent line where output pixels are exactly on an edge of the raster, e.g. at 180°W or 180°E for a global raster.
 - Reprojection accuracy: the tile → source pixel mapping is now an adaptively refined bilinear grid instead of a 4-corner interpolation. Corner-only mapping was off by about 1 output pixel at z8, 4 px at z6 and 15–25 px at z4; the error is now kept at about 0.125 output pixels. Tiles at fine zoom levels are unchanged.

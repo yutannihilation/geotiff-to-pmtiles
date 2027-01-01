@@ -6,10 +6,9 @@
 //!
 //! Nodata is matched before scaling, because different values can have the same 8-bit value.
 //!
-//! For all types, pixels are opaque if the band that is rendered as alpha is something else.
+//! Only the bands that are rendered are kept: gray or RGB, followed by alpha if there is any.
 
-use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{Read, Seek};
 use std::str::FromStr;
 
 use rayon::prelude::*;
@@ -18,6 +17,7 @@ use tiff::tags::{ExtraSamples, Tag};
 use tiff::{ColorType, TiffResult};
 
 use super::cache::ChunkData;
+use super::decoder::{TiffDecoder, open_decoder};
 use super::source::{SourceFile, check_ycbcr_support, ycbcr_to_rgb};
 use crate::resample::{NoDataSpec, parse_nodata};
 
@@ -180,7 +180,7 @@ fn nodata_for_type(nodata: NoDataSpec, sample_type: DecodingSampleType) -> Optio
     }
 }
 
-/// Number of bands that are rendered as color, which are the first ones.
+/// Number of color bands of a chunk with `stride` bands, which are the first ones.
 fn color_band_count(stride: usize) -> usize {
     if stride >= 3 { 3 } else { 1 }
 }
@@ -193,44 +193,54 @@ pub(super) fn color<T: Copy>(px: &[T]) -> [T; 3] {
     }
 }
 
-/// The band that is rendered as alpha.
+/// The alpha band of a chunk with `stride` bands.
 pub(super) fn alpha_band(stride: usize) -> Option<usize> {
-    match stride {
-        0 | 1 | 3 => None,
-        2 => Some(1),
-        _ => Some(3),
-    }
+    matches!(stride, 2 | 4).then(|| stride - 1)
 }
 
-/// Whether [`alpha_band()`] is really alpha. In a multi-band TIFF, it can be anything,
-/// e.g. near infrared. Like in GDAL, it is not alpha if the `ExtraSamples` tag is missing.
+/// The bands of a file that are rendered: the first 3 bands that are not alpha as RGB, or only
+/// the first one as gray if there are fewer, and the first alpha band, wherever it is.
 ///
-/// RGB with a 4th band is different: the `tiff` crate drops the band if the tag says that it is
-/// not alpha, and returns RGBA if the tag is missing.
-fn has_alpha<R: Read + Seek>(decoder: &mut Decoder<R>) -> bool {
-    match decoder.colortype() {
-        Ok(ColorType::RGBA(_)) => true,
-        Ok(ColorType::Multiband { num_samples, .. }) => {
-            let extra_samples = decoder
-                .get_tag_u16_vec(Tag::ExtraSamples)
-                .unwrap_or_default();
-            // They describe the last bands.
-            let first = usize::from(num_samples).saturating_sub(extra_samples.len());
-            alpha_band(num_samples.into())
-                .and_then(|band| extra_samples.get(band.checked_sub(first)?))
-                .and_then(|&value| ExtraSamples::from_u16(value))
-                .is_some_and(|extra| extra != ExtraSamples::Unspecified)
-        }
-        _ => false,
+/// Alpha is what the `ExtraSamples` tag says. Other bands can be anything, e.g. near infrared.
+/// Like in GDAL, there is no alpha if the tag is missing. The exception is RGB with a 4th band,
+/// which the `tiff` crate reads as RGBA.
+fn rendered_bands<R: Read + Seek>(decoder: &mut Decoder<R>) -> TiffResult<Vec<usize>> {
+    let color_type = decoder.colortype()?;
+    let band_count = usize::from(color_type.num_samples());
+    let extra_samples: Vec<u16> = decoder
+        .find_tag_unsigned_vec(Tag::ExtraSamples)?
+        .unwrap_or_default();
+    // They describe the last bands.
+    let first_extra = decoder
+        .find_tag_unsigned(Tag::SamplesPerPixel)?
+        .unwrap_or(1_usize)
+        .saturating_sub(extra_samples.len());
+    let mut alpha_bands: Vec<usize> = (first_extra..band_count)
+        .zip(extra_samples)
+        .filter(|&(_, value)| {
+            ExtraSamples::from_u16(value).is_some_and(|extra| extra != ExtraSamples::Unspecified)
+        })
+        .map(|(band, _)| band)
+        .collect();
+    if alpha_bands.is_empty() && matches!(color_type, ColorType::RGBA(_)) {
+        alpha_bands.push(3);
     }
+
+    let mut bands: Vec<usize> = (0..band_count)
+        .filter(|band| !alpha_bands.contains(band))
+        .collect();
+    bands.truncate(color_band_count(bands.len()));
+    bands.extend(alpha_bands.first());
+    Ok(bands)
 }
 
 /// What the samples of a source are.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct SampleFormat {
     pub(super) sample_type: DecodingSampleType,
     is_ycbcr: bool,
-    has_alpha: bool,
+    /// See [`rendered_bands()`].
+    bands: Vec<usize>,
 }
 
 impl SampleFormat {
@@ -243,8 +253,22 @@ impl SampleFormat {
         Ok(Self {
             sample_type: layout.sample_type.ok_or("unknown sample type")?,
             is_ycbcr: matches!(decoder.colortype()?, ColorType::YCbCr(_)),
-            has_alpha: has_alpha(decoder),
+            bands: rendered_bands(decoder)?,
         })
+    }
+
+    /// Keep only the bands that are rendered, in this order.
+    fn select_bands<T: Sample>(&self, data: Vec<T>, (width, height): (usize, usize)) -> Vec<T> {
+        let pixel_count = (width * height).max(1);
+        let band_count = (data.len() / pixel_count).max(1);
+        if self.bands.iter().copied().eq(0..band_count) {
+            return data;
+        }
+        let mut selected = Vec::with_capacity(pixel_count * self.bands.len());
+        for px in data.chunks_exact(band_count) {
+            selected.extend(self.bands.iter().map(|&band| px[band]));
+        }
+        selected
     }
 }
 
@@ -252,10 +276,6 @@ impl SampleFormat {
 fn is_nodata<T: Sample>(px: &[T], nodata: Option<[T; 3]>) -> bool {
     let color = color(px);
     color.iter().any(|v| v.to_f64().is_nan()) || nodata == Some(color)
-}
-
-fn stride(sample_count: usize, (width, height): (usize, usize)) -> usize {
-    (sample_count / (width * height).max(1)).max(1)
 }
 
 /// Empty if no pixel is nodata.
@@ -296,34 +316,27 @@ fn scale_samples<T: Sample>(data: &[T], stride: usize, range: ValueRange) -> Vec
 pub(super) fn convert_chunk(
     chunk: DecodingResult,
     size: (usize, usize),
-    format: SampleFormat,
+    format: &SampleFormat,
     conversion: &SampleConversion,
 ) -> ChunkData {
-    let (stride, mut data, nodata_mask) = match chunk {
+    let stride = format.bands.len();
+    let (data, nodata_mask) = match chunk {
         DecodingResult::U8(mut data) => {
             if format.is_ycbcr {
                 ycbcr_to_rgb(&mut data);
             }
-            let stride = stride(data.len(), size);
+            let data = format.select_bands(data, size);
             let mask = nodata_mask(&data, stride, conversion.nodata.and_then(nodata_as));
-            (stride, data, mask)
+            (data, mask)
         }
         chunk => with_samples!(chunk, samples => {
-            let stride = stride(samples.len(), size);
+            let samples = format.select_bands(samples, size);
             (
-                stride,
                 scale_samples(&samples, stride, conversion.range),
                 nodata_mask(&samples, stride, conversion.nodata.and_then(nodata_as)),
             )
         }),
     };
-    if !format.has_alpha
-        && let Some(band) = alpha_band(stride)
-    {
-        for px in data.chunks_exact_mut(stride) {
-            px[band] = 255;
-        }
-    }
     ChunkData {
         width: size.0,
         height: size.1,
@@ -338,9 +351,8 @@ fn value_range_of_samples<T: Sample>(
     data: &[T],
     stride: usize,
     nodata: Option<[T; 3]>,
-    has_alpha: bool,
 ) -> ValueRange {
-    let alpha_band = alpha_band(stride).filter(|_| has_alpha);
+    let alpha_band = alpha_band(stride);
     data.chunks_exact(stride)
         .filter(|px| !is_nodata(px, nodata))
         .filter(|px| alpha_band.is_none_or(|band| px[band].to_f64() > 0.0))
@@ -361,8 +373,8 @@ fn scan_value_range(
         .par_iter()
         .flat_map(|source| {
             // A decoder can be used only by one thread, so each thread opens the file.
-            let open = || Decoder::new(BufReader::new(File::open(&source.path)?));
-            let read = |decoder: &mut TiffResult<Decoder<_>>, chunk_idx| match decoder {
+            let open = || open_decoder(&source.path);
+            let read = |decoder: &mut TiffResult<TiffDecoder>, chunk_idx| match decoder {
                 Ok(decoder) => decoder.read_chunk(chunk_idx).map_err(|e| e.to_string()),
                 Err(e) => Err(e.to_string()),
             };
@@ -373,10 +385,9 @@ fn scan_value_range(
                         .map_err(|e| format!("{}: {e}", source.path.display()))?;
                     let size = source.layout.chunk_data_dimensions(chunk_idx);
                     Ok(with_samples!(chunk, samples => value_range_of_samples(
-                        &samples,
-                        stride(samples.len(), size),
+                        &source.format.select_bands(samples, size),
+                        source.format.bands.len(),
                         nodata.and_then(nodata_as),
-                        source.format.has_alpha,
                     )))
                 },
             )
@@ -472,15 +483,15 @@ mod tests {
     fn convert(
         chunk: DecodingResult,
         size: (usize, usize),
-        has_alpha: bool,
+        bands: &[usize],
         conversion: &SampleConversion,
     ) -> ChunkData {
         let format = SampleFormat {
             sample_type: DecodingSampleType::U8,
             is_ycbcr: false,
-            has_alpha,
+            bands: bands.to_vec(),
         };
-        convert_chunk(chunk, size, format, conversion)
+        convert_chunk(chunk, size, &format, conversion)
     }
 
     #[test]
@@ -549,13 +560,13 @@ mod tests {
             range: range(0.0, 60000.0),
         };
         let chunk = DecodingResult::U16(vec![1000, 1001, 4, 60000]);
-        let chunk = convert(chunk, (2, 2), false, &conversion);
+        let chunk = convert(chunk, (2, 2), &[0], &conversion);
         assert_eq!(chunk.data, [4, 4, 0, 255]);
         assert_eq!(chunk.nodata_mask, [true, false, false, false]);
 
         // In RGB, all bands must match.
         let chunk = DecodingResult::U16(vec![1000, 1000, 1000, 1000, 1000, 0]);
-        let chunk = convert(chunk, (2, 1), false, &conversion);
+        let chunk = convert(chunk, (2, 1), &[0, 1, 2], &conversion);
         assert_eq!(chunk.nodata_mask, [true, false]);
     }
 
@@ -566,7 +577,7 @@ mod tests {
             range: range(0.0, 1.0),
         };
         let chunk = DecodingResult::F32(vec![0.0, f32::NAN, 1.0]);
-        let chunk = convert(chunk, (3, 1), false, &conversion);
+        let chunk = convert(chunk, (3, 1), &[0], &conversion);
         assert_eq!(chunk.nodata_mask, [false, true, false]);
         assert_eq!((chunk.data[0], chunk.data[2]), (0, 255));
     }
@@ -577,13 +588,15 @@ mod tests {
             nodata: None,
             range: range(0.0, 10.0),
         };
-        for (has_alpha, expected) in [
-            (true, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
-            (false, [1, 2, 3, 255, 5, 6, 7, 8, 255, 10]),
+        for (bands, expected) in [
+            (&[0, 1, 2, 3, 4][..], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10][..]),
+            (&[0, 1, 2, 4], &[1, 2, 3, 5, 6, 7, 8, 10]),
+            (&[0, 1, 2], &[1, 2, 3, 6, 7, 8]),
+            (&[0, 3], &[1, 4, 6, 9]),
         ] {
             let chunk = DecodingResult::U8((1..=10).collect());
-            let chunk = convert(chunk, (2, 1), has_alpha, &conversion);
-            assert_eq!((chunk.stride, &chunk.data[..]), (5, &expected[..]));
+            let chunk = convert(chunk, (2, 1), bands, &conversion);
+            assert_eq!((chunk.stride, &chunk.data[..]), (bands.len(), expected));
             assert!(chunk.nodata_mask.is_empty());
         }
     }
@@ -594,13 +607,15 @@ mod tests {
             nodata: None,
             range: range(0.0, 1000.0),
         };
-        let data = vec![0, 500, 1000, 65535, 0, 0, 0, 32768];
-        for (has_alpha, expected) in [(true, [255, 128]), (false, [255, 255])] {
-            let chunk = DecodingResult::U16(data.clone());
-            let chunk = convert(chunk, (2, 1), has_alpha, &conversion);
-            assert_eq!(chunk.data[..3], [0, 128, 255]);
-            assert_eq!([chunk.data[3], chunk.data[7]], expected);
-        }
+        // The 4th band is neither a color nor alpha.
+        let data = vec![0, 500, 1000, 7, 65535, 0, 0, 0, 7, 32768];
+        let chunk = convert(
+            DecodingResult::U16(data),
+            (2, 1),
+            &[0, 1, 2, 4],
+            &conversion,
+        );
+        assert_eq!(chunk.data, [0, 128, 255, 255, 0, 0, 0, 128]);
     }
 
     #[test]
@@ -619,43 +634,31 @@ mod tests {
             1.0,
         ];
         let nodata = Some([-9999.0; 3]);
-        assert_eq!(
-            value_range_of_samples(&data, 2, nodata, true),
-            range(10.0, 20.0)
-        );
-        // If the second band is not alpha, the pixel with 0 counts.
-        assert_eq!(
-            value_range_of_samples(&data, 2, nodata, false),
-            range(10.0, 99.0)
-        );
-        // Only the first 3 of 5 bands are rendered.
-        let data = [3_i16, 4, 5, -100, 100];
-        assert_eq!(
-            value_range_of_samples(&data, 5, None, false),
-            range(3.0, 5.0)
-        );
+        assert_eq!(value_range_of_samples(&data, 2, nodata), range(10.0, 20.0));
+        // RGB has no alpha.
+        let data = [3_i16, 4, 0];
+        assert_eq!(value_range_of_samples(&data, 3, None), range(0.0, 4.0));
     }
 
     #[test]
-    fn alpha_is_detected_from_extra_samples() {
+    fn bands_are_chosen_by_extra_samples() {
+        use ExtraSamples::{AssociatedAlpha, UnassociatedAlpha as Alpha, Unspecified as Other};
         use tiff::encoder::{TiffEncoder, colortype};
 
+        // All bands except the first one are extra samples.
         for (extra_samples, expected) in [
-            (&[ExtraSamples::UnassociatedAlpha][..], true),
-            (&[ExtraSamples::AssociatedAlpha], true),
-            (&[ExtraSamples::Unspecified], false),
-            // Gray + 3 bands. The last one is rendered as alpha.
-            (&[ExtraSamples::Unspecified; 3], false),
-            (
-                &[
-                    ExtraSamples::Unspecified,
-                    ExtraSamples::Unspecified,
-                    ExtraSamples::UnassociatedAlpha,
-                ],
-                true,
-            ),
+            (&[Other][..], &[0][..]),
+            (&[Alpha], &[0, 1]),
+            (&[AssociatedAlpha], &[0, 1]),
+            (&[Other, Other], &[0, 1, 2]),
+            (&[Other, Alpha], &[0, 2]),
+            (&[Other, Other, Other], &[0, 1, 2]),
+            (&[Other, Other, Alpha], &[0, 1, 2, 3]),
+            (&[Alpha, Other, Other], &[0, 2, 3, 1]),
+            (&[Other, Other, Other, Alpha], &[0, 1, 2, 4]),
+            (&[Other, Other, Alpha, Alpha], &[0, 1, 2, 3]),
             // 2 bands without the tag
-            (&[], false),
+            (&[], &[0]),
         ] {
             let mut file = std::io::Cursor::new(Vec::new());
             let mut encoder = TiffEncoder::new(&mut file).unwrap();
@@ -671,7 +674,8 @@ mod tests {
             let mut decoder = Decoder::new(file).unwrap();
             let color_type = decoder.colortype().unwrap();
             assert!(matches!(color_type, ColorType::Multiband { .. }));
-            assert_eq!(has_alpha(&mut decoder), expected, "{extra_samples:?}");
+            let bands = rendered_bands(&mut decoder).unwrap();
+            assert_eq!(bands, expected, "{extra_samples:?}");
         }
     }
 

@@ -1,6 +1,5 @@
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{Read, Seek};
 use std::path::PathBuf;
 
 use tiff::ColorType;
@@ -8,6 +7,7 @@ use tiff::decoder::{Decoder, ifd};
 use tiff::tags::Tag;
 
 use super::cache::{ChunkData, ChunkKey};
+use super::decoder::TiffDecoder;
 use super::samples::{SampleFormat, alpha_band, color};
 
 pub(super) const TAG_YCBCR_COEFFICIENTS: Tag = Tag::Unknown(529);
@@ -75,7 +75,7 @@ impl ChunkLayout {
 /// An input file that is open for reading its chunks.
 pub(super) struct SourceFile {
     pub(super) path: PathBuf,
-    pub(super) decoder: Decoder<BufReader<File>>,
+    pub(super) decoder: TiffDecoder,
     pub(super) layout: ChunkLayout,
     pub(super) format: SampleFormat,
 }

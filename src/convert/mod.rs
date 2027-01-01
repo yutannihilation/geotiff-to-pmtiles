@@ -1,17 +1,16 @@
 pub(crate) mod cache;
+mod decoder;
 mod render;
 mod samples;
 mod source;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
 use pmtiles::{Compression, PmTilesWriter, TileCoord, TileId, TileType};
 use rayon::prelude::*;
-use tiff::decoder::Decoder;
 
 use crate::cli::{PngCompression, Resampling, TileFormat};
 use crate::resample::{
@@ -22,6 +21,7 @@ use crate::resample::{
 };
 
 use self::cache::{ChunkData, ChunkKey};
+use self::decoder::open_decoder;
 use self::render::{render_tile_chunked, source_margin};
 pub use self::samples::ValueRange;
 use self::samples::{SampleConversion, SampleFormat, convert_chunk, resolve_nodata, resolve_range};
@@ -258,7 +258,7 @@ fn read_chunks(
                     source_idx: *source_idx,
                     chunk_idx,
                 },
-                convert_chunk(chunk, size, source.format, conversion),
+                convert_chunk(chunk, size, &source.format, conversion),
             );
         }
     }
@@ -632,8 +632,7 @@ fn open_sources(paths: &[PathBuf]) -> Result<Vec<SourceFile>, Box<dyn std::error
     let mut sources = Vec::with_capacity(paths.len());
 
     for path in paths {
-        let file = File::open(path)?;
-        let mut decoder = Decoder::new(BufReader::new(file))?;
+        let mut decoder = open_decoder(path)?;
 
         let layout = ChunkLayout::from_decoder(&mut decoder).map_err(|e| {
             format!(
@@ -683,8 +682,10 @@ mod tests {
     use crate::resample::{Crs, GeoTransform, Pt, WORLD_WIDTH};
     use pmtiles::PmTilesReader;
     use std::num::NonZeroU64;
-    use tiff::encoder::{Rational, TiffEncoder, TiffValue, colortype};
-    use tiff::tags::{ExtraSamples, Tag};
+    use tiff::encoder::{
+        Rational, TiffEncoder, TiffKind, TiffKindBig, TiffKindStandard, TiffValue, colortype,
+    };
+    use tiff::tags::{ExtraSamples, Predictor, Tag};
 
     /// 1° of longitude in Web Mercator metres.
     const DEGREE: f64 = WORLD_WIDTH / 360.0;
@@ -1140,41 +1141,69 @@ mod tests {
     }
 
     #[test]
-    fn read_chunks_uses_only_alpha_as_alpha() {
-        use ExtraSamples::{UnassociatedAlpha, Unspecified};
+    fn read_chunks_returns_colors_and_alpha() {
+        use ExtraSamples::{UnassociatedAlpha as Alpha, Unspecified as Other};
 
         /// Write a u8 TIFF with two pixels and read it.
-        fn read<C: colortype::ColorType<Inner = u8>>(
+        fn read<C: colortype::ColorType<Inner = u8>, K: TiffKind>(
+            predictor: Predictor,
             extra_samples: &[ExtraSamples],
             data: &[u8],
         ) -> Vec<u8> {
-            let path = temp_tiff_path("alpha");
-            let mut encoder = TiffEncoder::new(File::create(&path).unwrap()).unwrap();
+            let mut data = data.to_vec();
+            if predictor == Predictor::Horizontal {
+                // The encoder ignores the extra samples, so do it here.
+                let band_count = data.len() / 2;
+                let (first, second) = data.split_at_mut(band_count);
+                second.iter_mut().zip(first).for_each(|(b, a)| *b -= *a);
+            }
+            let path = temp_tiff_path("bands");
+            let mut encoder =
+                TiffEncoder::<_, K>::new_generic(File::create(&path).unwrap()).unwrap();
             let mut image = encoder.new_image::<C>(2, 1).unwrap();
             if !extra_samples.is_empty() {
                 image.extra_samples(extra_samples).unwrap();
             }
-            image.write_data(data).unwrap();
+            image
+                .encoder()
+                .write_tag(Tag::Predictor, predictor)
+                .unwrap();
+            image.write_data(&data).unwrap();
             let chunks = read_all_chunks(path.clone());
             std::fs::remove_file(path).unwrap();
             chunks[0].data.clone()
         }
 
-        let two_bands = [10, 20, 30, 40];
-        let four_bands = [10, 20, 30, 40, 50, 60, 70, 80];
+        fn check<K: TiffKind>() {
+            let none = Predictor::None;
+            let gray = read::<colortype::Gray8, K>;
+            assert_eq!(gray(none, &[Other], &[1, 2, 3, 4]), [1, 3]);
+            assert_eq!(gray(none, &[Alpha], &[1, 2, 3, 4]), [1, 2, 3, 4]);
 
-        let data = read::<colortype::Gray8>(&[Unspecified], &two_bands);
-        assert_eq!(data, [10, 255, 30, 255]);
-        let data = read::<colortype::Gray8>(&[Unspecified; 3], &four_bands);
-        assert_eq!(data, [10, 20, 30, 255, 50, 60, 70, 255]);
+            let four = [1, 2, 3, 4, 50, 60, 70, 80];
+            let five = [1, 2, 3, 4, 5, 60, 70, 80, 90, 100];
+            let four_without_last = [1, 2, 3, 50, 60, 70];
+            let five_without_fourth = [1, 2, 3, 5, 60, 70, 80, 100];
+            assert_eq!(gray(none, &[Other; 3], &four), four_without_last);
+            assert_eq!(
+                gray(none, &[Other, Other, Other, Alpha], &five),
+                five_without_fourth
+            );
 
-        // Alpha is used as it is.
-        let data = read::<colortype::Gray8>(&[UnassociatedAlpha], &two_bands);
-        assert_eq!(data, two_bands);
-        let data = read::<colortype::RGB8>(&[UnassociatedAlpha], &four_bands);
-        assert_eq!(data, four_bands);
-        // RGB with 4 bands, but without the ExtraSamples tag
-        assert_eq!(read::<colortype::RGBA8>(&[], &four_bands), four_bands);
+            for predictor in [none, Predictor::Horizontal] {
+                let rgb = read::<colortype::RGB8, K>;
+                assert_eq!(rgb(predictor, &[Alpha], &four), four);
+                assert_eq!(rgb(predictor, &[Other], &four), four_without_last);
+                assert_eq!(rgb(predictor, &[Other, Alpha], &five), five_without_fourth);
+                // Without the ExtraSamples tag
+                let rgba = read::<colortype::RGBA8, K>;
+                assert_eq!(rgba(predictor, &[], &four), four);
+                let cmyk = read::<colortype::CMYK8, K>;
+                assert_eq!(cmyk(predictor, &[Alpha], &five), five_without_fourth);
+            }
+        }
+        check::<TiffKindStandard>();
+        check::<TiffKindBig>();
     }
 
     #[test]
