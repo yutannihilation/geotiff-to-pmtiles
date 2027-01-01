@@ -32,6 +32,7 @@
 - The bounds of rasters in a projected CRS now include the middle of the edges, not only the corners. Previously, tiles could be missing at an edge that is curved in Web Mercator.
 - GeoTIFFs with a custom projection (without an EPSG code) are now a clear error. Previously, projected coordinates were treated as degrees.
 - GeoTIFFs with YCbCr color (mostly JPEG-compressed) are now converted with correct colors. Previously, Y, Cb and Cr were treated as R, G and B. Uncommon kinds of YCbCr that cannot be converted are an error.
+- Conversion of many input files no longer fails with "Too many open files". Only a limited number of files is kept open. ([#68](https://github.com/yutannihilation/geotiff-to-pmtiles/issues/68))
 
 ## [v0.0.14] (2026-03-31)
 

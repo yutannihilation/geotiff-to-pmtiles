@@ -1,17 +1,16 @@
 pub(crate) mod cache;
+mod decoders;
 mod render;
 mod source;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::BufReader;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use pmtiles::{Compression, PmTilesWriter, TileCoord, TileId, TileType};
 use rayon::prelude::*;
 use tiff::ColorType;
-use tiff::decoder::Decoder;
 
 use crate::cli::{PngCompression, Resampling, TileFormat};
 use crate::resample::{
@@ -22,6 +21,7 @@ use crate::resample::{
 };
 
 use self::cache::{ChunkData, ChunkKey};
+use self::decoders::{DecoderPool, SourceDecoder};
 use self::render::{render_tile_chunked, source_margin};
 use self::source::{
     ChunkLayout, ChunkedTiffSampler, SourceSampler, check_ycbcr_support, normalize_decoding_result,
@@ -226,10 +226,38 @@ fn compute_chunk_requirements(
     (needed_chunks, selected_sources)
 }
 
+/// Read and decompress a single chunk, and convert it to 8-bit gray or RGB, with or without alpha.
+fn read_chunk(
+    decoder: &mut SourceDecoder,
+    layout: &ChunkLayout,
+    chunk_idx: u32,
+) -> Result<ChunkData, Box<dyn std::error::Error>> {
+    let is_ycbcr = matches!(decoder.colortype(), Ok(ColorType::YCbCr(_)));
+    let result = decoder.read_chunk(chunk_idx)?;
+    let mut data = normalize_decoding_result(result);
+    if is_ycbcr {
+        ycbcr_to_rgb(&mut data);
+    }
+
+    let (width, height) = layout.chunk_data_dimensions(chunk_idx);
+    let (width, height) = (width as usize, height as usize);
+    let stride = if width == 0 || height == 0 {
+        1
+    } else {
+        (data.len() / (width * height)).max(1)
+    };
+    Ok(ChunkData {
+        width,
+        height,
+        stride,
+        data,
+    })
+}
+
 /// Read and decompress needed TIFF chunks synchronously via the tiff crate.
 fn read_chunks(
     needed_chunks: &HashSet<ChunkKey>,
-    decoders: &mut [Decoder<BufReader<File>>],
+    decoders: &DecoderPool,
     layouts: &[ChunkLayout],
 ) -> Result<HashMap<ChunkKey, ChunkData>, Box<dyn std::error::Error>> {
     if needed_chunks.is_empty() {
@@ -248,39 +276,20 @@ fn read_chunks(
     let mut chunk_map = HashMap::with_capacity(needed_chunks.len());
     for (source_idx, chunk_indices) in &mut by_source {
         chunk_indices.sort_unstable();
-        let layout = &layouts[*source_idx];
-        let decoder = &mut decoders[*source_idx];
-        let is_ycbcr = matches!(decoder.colortype(), Ok(ColorType::YCbCr(_)));
-
-        for &chunk_idx in chunk_indices.iter() {
-            let result = decoder.read_chunk(chunk_idx)?;
-            let mut data = normalize_decoding_result(result);
-            if is_ycbcr {
-                ycbcr_to_rgb(&mut data);
-            }
-
-            let (cw, ch) = layout.chunk_data_dimensions(chunk_idx);
-            let cw = cw as usize;
-            let ch = ch as usize;
-            let stride = if cw == 0 || ch == 0 {
-                1
-            } else {
-                (data.len() / (cw * ch)).max(1)
-            };
-
-            chunk_map.insert(
-                ChunkKey {
+        decoders.with_decoder(*source_idx, |decoder| {
+            for &chunk_idx in chunk_indices.iter() {
+                let key = ChunkKey {
                     source_idx: *source_idx,
                     chunk_idx,
-                },
-                ChunkData {
-                    width: cw,
-                    height: ch,
-                    stride,
-                    data,
-                },
-            );
-        }
+                };
+                let chunk = read_chunk(decoder, &layouts[*source_idx], chunk_idx).map_err(|e| {
+                    let path = decoders.path(*source_idx).display();
+                    format!("{path}: failed to read chunk {chunk_idx}: {e}")
+                })?;
+                chunk_map.insert(key, chunk);
+            }
+            Ok(())
+        })?;
     }
 
     Ok(chunk_map)
@@ -388,7 +397,7 @@ pub fn convert(
 
     // Open all source TIFFs and compute layouts.
     let source_paths: Vec<_> = sources_meta.iter().map(|m| m.path.clone()).collect();
-    let (mut decoders, layouts) = open_sources(&source_paths)?;
+    let (decoders, layouts) = open_sources(&source_paths)?;
 
     let source_specs: Vec<SourceSpec> = sources_meta
         .into_iter()
@@ -558,7 +567,7 @@ pub fn convert(
             .collect();
 
         // Phase 2: Read all needed chunks synchronously
-        let chunk_map = read_chunks(&batch_chunks, &mut decoders, &layouts)?;
+        let chunk_map = read_chunks(&batch_chunks, &decoders, &layouts)?;
 
         // Phase 3: Render tiles in parallel with rayon
         let tx = encoded_tx.clone();
@@ -678,55 +687,60 @@ pub fn convert(
     Ok(())
 }
 
-/// Open all source TIFFs as sync Decoders and compute their chunk layouts.
-type SourceDecoders = (Vec<Decoder<BufReader<File>>>, Vec<ChunkLayout>);
+/// Check that all source TIFFs are supported and compute their chunk layouts.
+fn open_sources(
+    paths: &[PathBuf],
+) -> Result<(DecoderPool, Vec<ChunkLayout>), Box<dyn std::error::Error>> {
+    let decoders = DecoderPool::new(paths.to_vec());
+    let layouts = paths
+        .iter()
+        .enumerate()
+        .map(|(source_idx, path)| {
+            decoders.with_decoder(source_idx, |decoder| read_layout(decoder, path))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((decoders, layouts))
+}
 
-fn open_sources(paths: &[PathBuf]) -> Result<SourceDecoders, Box<dyn std::error::Error>> {
-    let mut decoders = Vec::with_capacity(paths.len());
-    let mut layouts = Vec::with_capacity(paths.len());
+/// Compute the chunk layout of a source, or return an error if it is not supported.
+fn read_layout(
+    decoder: &mut SourceDecoder,
+    path: &Path,
+) -> Result<ChunkLayout, Box<dyn std::error::Error>> {
+    let layout = ChunkLayout::from_decoder(decoder).map_err(|e| {
+        format!(
+            "{}: unsupported TIFF layout (no valid chunk layout): {e}",
+            path.display()
+        )
+    })?;
 
-    for path in paths {
-        let file = File::open(path)?;
-        let mut decoder = Decoder::new(BufReader::new(file))?;
+    // Check planar configuration — only chunky is supported
+    let planar = decoder
+        .get_tag_u32(TAG_PLANAR_CONFIGURATION)
+        .ok()
+        .map(|v| v as u16)
+        .unwrap_or(1);
+    if planar == 2 {
+        return Err(format!(
+            "{}: planar TIFF configuration is not supported",
+            path.display()
+        )
+        .into());
+    }
 
-        let layout = ChunkLayout::from_decoder(&mut decoder).map_err(|e| {
+    // Reject what `read_chunks()` can't handle before the output file is created.
+    decoder
+        .image_chunk_buffer_layout(0)
+        .map_err(Into::into)
+        .and_then(|_| check_ycbcr_support(decoder))
+        .map_err(|e| {
             format!(
-                "{}: unsupported TIFF layout (no valid chunk layout): {e}",
+                "{0}: unsupported pixel format: {e}. Convert it to RGB, e.g. `gdal_translate -co TILED=YES -co COMPRESS=DEFLATE {0} <output>`",
                 path.display()
             )
         })?;
 
-        // Check planar configuration — only chunky is supported
-        let planar = decoder
-            .get_tag_u32(TAG_PLANAR_CONFIGURATION)
-            .ok()
-            .map(|v| v as u16)
-            .unwrap_or(1);
-        if planar == 2 {
-            return Err(format!(
-                "{}: planar TIFF configuration is not supported",
-                path.display()
-            )
-            .into());
-        }
-
-        // Reject what `read_chunks()` can't handle before the output file is created.
-        decoder
-            .image_chunk_buffer_layout(0)
-            .map_err(Into::into)
-            .and_then(|_| check_ycbcr_support(&mut decoder))
-            .map_err(|e| {
-                format!(
-                    "{0}: unsupported pixel format: {e}. Convert it to RGB, e.g. `gdal_translate -co TILED=YES -co COMPRESS=DEFLATE {0} <output>`",
-                    path.display()
-                )
-            })?;
-
-        decoders.push(decoder);
-        layouts.push(layout);
-    }
-
-    Ok((decoders, layouts))
+    Ok(layout)
 }
 
 #[cfg(test)]
@@ -901,8 +915,7 @@ mod tests {
             .unwrap()
             .write_image::<colortype::RGB8>(width as u32, height as u32, data)
             .unwrap();
-        let (mut decoders, layouts) = open_sources(std::slice::from_ref(&path)).unwrap();
-        std::fs::remove_file(path).unwrap();
+        let (decoders, layouts) = open_sources(std::slice::from_ref(&path)).unwrap();
 
         let spec = SourceSpec {
             width,
@@ -913,7 +926,8 @@ mod tests {
         let parts = source_parts(std::slice::from_ref(&spec)).unwrap();
         let (chunks, selected) =
             compute_chunk_requirements(tile, std::slice::from_ref(&spec), &parts, resampling);
-        let chunk_map = read_chunks(&chunks, &mut decoders, &layouts).unwrap();
+        let chunk_map = read_chunks(&chunks, &decoders, &layouts).unwrap();
+        std::fs::remove_file(path).unwrap();
         let mut out = Vec::new();
         render_tile_chunked(
             &mut make_samplers(&[spec]),
@@ -1151,10 +1165,10 @@ mod tests {
 
     /// Read all chunks of a file in the order of the index.
     fn read_all_chunks(path: PathBuf) -> Vec<ChunkData> {
-        let (mut decoders, layouts) = open_sources(&[path]).unwrap();
+        let (decoders, layouts) = open_sources(&[path]).unwrap();
         let keys: Vec<_> = all_chunk_keys(&layouts[0]).collect();
         let needed = keys.iter().copied().collect();
-        let mut chunks = read_chunks(&needed, &mut decoders, &layouts).unwrap();
+        let mut chunks = read_chunks(&needed, &decoders, &layouts).unwrap();
         keys.iter().map(|k| chunks.remove(k).unwrap()).collect()
     }
 
@@ -1257,7 +1271,7 @@ mod tests {
             all_chunks: bool,
         ) -> Vec<u8> {
             let meta = crate::resample::read_source_metadata(self.0.clone(), None).unwrap();
-            let (mut decoders, layouts) = open_sources(std::slice::from_ref(&self.0)).unwrap();
+            let (decoders, layouts) = open_sources(std::slice::from_ref(&self.0)).unwrap();
             let specs = [SourceSpec::from_meta(meta, layouts[0].clone())];
             let parts = source_parts(&specs).unwrap();
             let (mut chunks, selected) =
@@ -1265,7 +1279,7 @@ mod tests {
             if all_chunks {
                 chunks = all_chunk_keys(&layouts[0]).collect();
             }
-            let chunk_map = read_chunks(&chunks, &mut decoders, &layouts).unwrap();
+            let chunk_map = read_chunks(&chunks, &decoders, &layouts).unwrap();
             let mut samplers = make_samplers(&specs);
             let mut out = Vec::new();
             render_tile_chunked(
