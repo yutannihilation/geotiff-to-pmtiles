@@ -24,9 +24,7 @@ use crate::resample::{
 use self::cache::{ChunkData, ChunkKey};
 use self::render::{render_tile_chunked, source_margin};
 pub use self::samples::ValueRange;
-use self::samples::{
-    SampleFormat, convert_chunk, read_original_chunk, resolve_nodata, resolve_range,
-};
+use self::samples::{SampleFormat, convert_chunk, resolve_nodata, resolve_range};
 use self::source::{ChunkLayout, ChunkedTiffSampler, SourceFile, SourceSampler};
 
 /// Default batch size for tile processing. Controls memory: each batch pre-loads
@@ -253,14 +251,18 @@ fn read_chunks(
         let source = &mut sources[*source_idx];
 
         for &chunk_idx in chunk_indices.iter() {
-            let chunk = read_original_chunk(&mut source.decoder, chunk_idx, source.format)?;
+            let chunk = source
+                .format
+                .read_chunk(&mut source.decoder, chunk_idx, source.nodata)?;
+            // Pixels of chunks that are not in the map are nodata.
+            let Some(chunk) = chunk else { continue };
             let size = source.layout.chunk_data_dimensions(chunk_idx);
             chunk_map.insert(
                 ChunkKey {
                     source_idx: *source_idx,
                     chunk_idx,
                 },
-                convert_chunk(chunk, size, source.format, source.nodata, range),
+                convert_chunk(chunk, size, &source.format, source.nodata, range),
             );
         }
     }
@@ -687,7 +689,7 @@ mod tests {
     use pmtiles::PmTilesReader;
     use std::num::NonZeroU64;
     use tiff::encoder::{Rational, TiffEncoder, TiffValue, colortype};
-    use tiff::tags::{PhotometricInterpretation, Tag};
+    use tiff::tags::{self, PhotometricInterpretation, Tag};
 
     /// 1° of longitude in Web Mercator metres.
     const DEGREE: f64 = WORLD_WIDTH / 360.0;
@@ -1447,6 +1449,44 @@ mod tests {
     }
 
     #[test]
+    fn missing_chunks_are_nodata_or_zero() {
+        // The first 10 rows, each of which is a chunk, are not in the file.
+        let value = |x: u32, y: u32| if y < 10 { 0 } else { 1000 + x as u16 };
+        let rasters = [DegreeRaster::new::<colortype::Gray16, _>(
+            "missing_chunks",
+            false,
+            (10.0, 50.0),
+            (40, 40),
+            None,
+            |x, y| [value(x, y)],
+        )];
+        let path = &rasters[0].0;
+        let mut file = std::fs::read(path).unwrap();
+        let mut decoder = Decoder::new(std::io::Cursor::new(&file)).unwrap();
+        let offsets: Vec<u8> = decoder
+            .get_tag_u64_vec(Tag::StripOffsets)
+            .unwrap()
+            .into_iter()
+            .flat_map(|offset| (offset as u32).to_ne_bytes())
+            .collect();
+        let at = file
+            .windows(offsets.len())
+            .position(|bytes| bytes == offsets)
+            .unwrap();
+        file[at..][..10 * size_of::<u32>()].fill(0);
+        std::fs::write(path, file).unwrap();
+
+        check_converted_tile(&rasters, None, None, |x, y| {
+            Some((f64::from(value(x, y)) / 1039.0 * 255.0).round() as u8)
+        })
+        .unwrap();
+        check_converted_tile(&rasters, Some("7"), None, |x, y| {
+            (y >= 10).then_some((f64::from(x) / 39.0 * 255.0).round() as u8)
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn u8_is_not_scaled() {
         let rasters = [DegreeRaster::new::<colortype::Gray8, _>(
             "u8",
@@ -1473,7 +1513,7 @@ mod tests {
         type Inner = C::Inner;
         const TIFF_VALUE: PhotometricInterpretation = PhotometricInterpretation::WhiteIsZero;
         const BITS_PER_SAMPLE: &'static [u16] = C::BITS_PER_SAMPLE;
-        const SAMPLE_FORMAT: &'static [tiff::tags::SampleFormat] = C::SAMPLE_FORMAT;
+        const SAMPLE_FORMAT: &'static [tags::SampleFormat] = C::SAMPLE_FORMAT;
 
         fn horizontal_predict(row: &[Self::Inner], result: &mut Vec<Self::Inner>) {
             C::horizontal_predict(row, result);

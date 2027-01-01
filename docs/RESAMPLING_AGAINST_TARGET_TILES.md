@@ -215,7 +215,7 @@ Rows of the box are read chunk segment by chunk segment (`for_each_pixel_in_row(
 - one value: grayscale (e.g. `0`)
 - three values: RGB (e.g. `255,255,255`)
 
-`is_nodata()` in `src/convert/samples.rs` checks RGB channels only. It is called once per source pixel when a chunk is decoded, before samples are scaled to 8 bits, and the result is kept in `ChunkData::nodata_mask`.
+`is_nodata()` in `src/convert/samples.rs` checks RGB channels only. It is called once per source pixel when a chunk is decoded, before samples are scaled to 8 bits, and the result is kept in `ChunkData::nodata_mask`. Pixels of chunks that are not in the chunk map are nodata, too.
 
 When a sampled pixel is nodata:
 
