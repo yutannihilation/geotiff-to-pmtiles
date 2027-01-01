@@ -9,14 +9,15 @@
 use std::io::{Read, Seek};
 use std::str::FromStr;
 
+use half::f16;
 use tiff::decoder::{Decoder, DecodingResult, DecodingSampleType};
-use tiff::tags::{ExtraSamples, Tag};
+use tiff::tags::{ExtraSamples, PhotometricInterpretation, Tag};
 use tiff::{ColorType, TiffResult};
 
 use super::cache::{ChunkData, ChunkKey};
 use super::decoders::DecoderPool;
 use super::source::{SourceFile, check_ycbcr_support, ycbcr_to_rgb};
-use crate::resample::{NoDataSpec, parse_nodata};
+use crate::resample::{NoDataSpec, NoDataValue, parse_nodata};
 
 /// The values that become 0 and 255. Values outside are clamped.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -87,8 +88,10 @@ trait Sample: Copy + PartialEq {
     /// For floats, 1 is common, too. Since larger values are clamped, both are opaque.
     const OPAQUE: f64;
     fn to_f64(self) -> f64;
-    /// `None` if the type doesn't have the value. Floats are rounded to the precision of the type.
-    fn from_f64(value: f64) -> Option<Self>;
+    /// The nodata value as it is stored in a file of this type. `None` if it can't be stored.
+    fn from_nodata(value: NoDataValue) -> Option<Self>;
+    /// What the `tiff` crate does to samples if 0 is white.
+    fn invert(self) -> Self;
 }
 
 macro_rules! impl_sample_for_integers {
@@ -98,9 +101,11 @@ macro_rules! impl_sample_for_integers {
             fn to_f64(self) -> f64 {
                 self as f64
             }
-            fn from_f64(value: f64) -> Option<Self> {
-                let converted = value as Self;
-                (converted as f64 == value).then_some(converted)
+            fn from_nodata(value: NoDataValue) -> Option<Self> {
+                value.integer?.try_into().ok()
+            }
+            fn invert(self) -> Self {
+                !self
             }
         }
     )*};
@@ -110,26 +115,32 @@ impl_sample_for_integers!(
     i8: i8::MAX, i16: i16::MAX, i32: 255, i64: 255
 );
 
-impl Sample for f32 {
-    const OPAQUE: f64 = 1.0;
-    fn to_f64(self) -> f64 {
-        self.into()
-    }
-    fn from_f64(value: f64) -> Option<Self> {
-        let rounded = value as f32;
-        (rounded.is_infinite() == value.is_infinite()).then_some(rounded)
-    }
+macro_rules! impl_sample_for_floats {
+    ($($t:ty: $from_nodata:expr),*) => {$(
+        impl Sample for $t {
+            const OPAQUE: f64 = 1.0;
+            fn to_f64(self) -> f64 {
+                self.into()
+            }
+            fn from_nodata(value: NoDataValue) -> Option<Self> {
+                $from_nodata(value.float)
+            }
+            fn invert(self) -> Self {
+                <$t>::from(1_i8) - self
+            }
+        }
+    )*};
 }
-
-impl Sample for f64 {
-    const OPAQUE: f64 = 1.0;
-    fn to_f64(self) -> f64 {
-        self
-    }
-    fn from_f64(value: f64) -> Option<Self> {
-        Some(value)
-    }
-}
+impl_sample_for_floats!(
+    // Like GDAL, clamp values such as the minimum of f32, which is common as nodata.
+    f16: |v: f64| Some(f16::from_f64(if v.is_finite() {
+        v.clamp(f16::MIN.into(), f16::MAX.into())
+    } else {
+        v
+    })),
+    f32: |v: f64| Some(v as f32).filter(|rounded| rounded.is_infinite() == v.is_infinite()),
+    f64: Some
+);
 
 /// Evaluate `$body` with the samples of a `DecodingResult` as `$samples`.
 macro_rules! with_samples {
@@ -143,10 +154,7 @@ macro_rules! with_samples {
             DecodingResult::I16($samples) => $body,
             DecodingResult::I32($samples) => $body,
             DecodingResult::I64($samples) => $body,
-            DecodingResult::F16(samples) => {
-                let $samples: Vec<f32> = samples.into_iter().map(f32::from).collect();
-                $body
-            }
+            DecodingResult::F16($samples) => $body,
             DecodingResult::F32($samples) => $body,
             DecodingResult::F64($samples) => $body,
         }
@@ -154,27 +162,79 @@ macro_rules! with_samples {
 }
 
 fn nodata_as<T: Sample>(nodata: NoDataSpec) -> Option<[T; 3]> {
-    let [r, g, b] = nodata.0.map(T::from_f64);
+    let [r, g, b] = nodata.0.map(T::from_nodata);
     Some([r?, g?, b?])
 }
 
-/// The nodata value as it is stored in a file of the sample type. `None` if it can't be stored.
-fn nodata_for_type(nodata: NoDataSpec, sample_type: DecodingSampleType) -> Option<NoDataSpec> {
-    fn stored<T: Sample>(nodata: NoDataSpec) -> Option<NoDataSpec> {
-        Some(NoDataSpec(nodata_as::<T>(nodata)?.map(T::to_f64)))
+/// Evaluate `$body` with the type of the samples as `$t`.
+macro_rules! with_sample_type {
+    ($sample_type:expr, $t:ident => $body:expr) => {
+        match $sample_type {
+            DecodingSampleType::U8 => {
+                type $t = u8;
+                $body
+            }
+            DecodingSampleType::U16 => {
+                type $t = u16;
+                $body
+            }
+            DecodingSampleType::U32 => {
+                type $t = u32;
+                $body
+            }
+            DecodingSampleType::U64 => {
+                type $t = u64;
+                $body
+            }
+            DecodingSampleType::I8 => {
+                type $t = i8;
+                $body
+            }
+            DecodingSampleType::I16 => {
+                type $t = i16;
+                $body
+            }
+            DecodingSampleType::I32 => {
+                type $t = i32;
+                $body
+            }
+            DecodingSampleType::I64 => {
+                type $t = i64;
+                $body
+            }
+            DecodingSampleType::F16 => {
+                type $t = f16;
+                $body
+            }
+            DecodingSampleType::F32 => {
+                type $t = f32;
+                $body
+            }
+            DecodingSampleType::F64 => {
+                type $t = f64;
+                $body
+            }
+        }
+    };
+}
+
+/// Whether a file of the sample type can have the nodata value.
+fn nodata_fits(nodata: NoDataSpec, sample_type: DecodingSampleType) -> bool {
+    with_sample_type!(sample_type, T => nodata_as::<T>(nodata).is_some())
+}
+
+/// Whether two nodata values are the same in a file of the sample type.
+fn is_same_nodata(a: NoDataSpec, b: NoDataSpec, sample_type: DecodingSampleType) -> bool {
+    fn is_same<T: Sample>(a: NoDataSpec, b: NoDataSpec) -> bool {
+        let (Some(a), Some(b)) = (nodata_as::<T>(a), nodata_as::<T>(b)) else {
+            return false;
+        };
+        let is_nan = |v: T| v.to_f64().is_nan();
+        a.into_iter()
+            .zip(b)
+            .all(|(a, b)| a == b || (is_nan(a) && is_nan(b)))
     }
-    match sample_type {
-        DecodingSampleType::U8 => stored::<u8>(nodata),
-        DecodingSampleType::U16 => stored::<u16>(nodata),
-        DecodingSampleType::U32 => stored::<u32>(nodata),
-        DecodingSampleType::U64 => stored::<u64>(nodata),
-        DecodingSampleType::I8 => stored::<i8>(nodata),
-        DecodingSampleType::I16 => stored::<i16>(nodata),
-        DecodingSampleType::I32 => stored::<i32>(nodata),
-        DecodingSampleType::I64 => stored::<i64>(nodata),
-        DecodingSampleType::F16 | DecodingSampleType::F32 => stored::<f32>(nodata),
-        DecodingSampleType::F64 => stored::<f64>(nodata),
-    }
+    with_sample_type!(sample_type, T => is_same::<T>(a, b))
 }
 
 /// RGB of a pixel. Gray is R = G = B.
@@ -217,6 +277,8 @@ pub(super) struct SampleFormat {
     // The fields below are not used for 8-bit sources, whose samples are used as they are decoded.
     /// The band that is alpha
     alpha: Option<usize>,
+    /// Whether 0 is white. In this case, the `tiff` crate inverts the samples.
+    is_inverted: bool,
 }
 
 impl SampleFormat {
@@ -230,22 +292,40 @@ impl SampleFormat {
             sample_type: layout.sample_type.ok_or("unknown sample type")?,
             is_ycbcr: matches!(decoder.colortype()?, ColorType::YCbCr(_)),
             alpha: None,
+            is_inverted: false,
         };
         if format.sample_type != DecodingSampleType::U8 {
             format.alpha = find_alpha(decoder)?;
+            format.is_inverted = decoder.get_tag_u32(Tag::PhotometricInterpretation)?
+                == u32::from(PhotometricInterpretation::WhiteIsZero.to_u16());
         }
         Ok(format)
     }
-}
 
-/// Read a chunk. Return its size in pixels, too.
-pub(super) fn read_chunk<R: Read + Seek>(
-    decoder: &mut Decoder<R>,
-    chunk_idx: u32,
-) -> TiffResult<(DecodingResult, (usize, usize))> {
-    let chunk = decoder.read_chunk(chunk_idx)?;
-    let (width, height) = decoder.chunk_data_dimensions(chunk_idx);
-    Ok((chunk, (width as usize, height as usize)))
+    /// Read a chunk with its original samples. Return its size in pixels, too.
+    pub(super) fn read_chunk<R: Read + Seek>(
+        &self,
+        decoder: &mut Decoder<R>,
+        chunk_idx: u32,
+    ) -> TiffResult<(DecodingResult, (usize, usize))> {
+        let mut chunk = decoder.read_chunk(chunk_idx)?;
+        if self.is_inverted {
+            with_samples!(&mut chunk, samples => samples.iter_mut().for_each(|v| *v = v.invert()));
+        }
+        let (width, height) = decoder.chunk_data_dimensions(chunk_idx);
+        Ok((chunk, (width as usize, height as usize)))
+    }
+
+    /// The nodata value in the samples of [`Self::read_chunk()`].
+    fn nodata<T: Sample>(&self, nodata: Option<NoDataSpec>) -> Option<[T; 3]> {
+        let nodata = nodata_as::<T>(nodata?)?;
+        // Floats can change slightly if they are inverted twice.
+        Some(if self.is_inverted {
+            nodata.map(|v| v.invert().invert())
+        } else {
+            nodata
+        })
+    }
 }
 
 /// The samples of a chunk and which ones of them are rendered.
@@ -292,7 +372,7 @@ fn is_nodata<T: Sample>(color_bands: &[T], nodata: Option<[T; 3]>) -> bool {
 
 /// Empty if no pixel is nodata.
 fn nodata_mask<T: Sample>(pixels: Pixels<T>, nodata: Option<[T; 3]>) -> Vec<bool> {
-    let can_be_nan = T::from_f64(f64::NAN).is_some();
+    let can_be_nan = T::from_nodata(f64::NAN.into()).is_some();
     if nodata.is_none() && !can_be_nan {
         return Vec::new();
     }
@@ -308,12 +388,19 @@ fn nodata_mask<T: Sample>(pixels: Pixels<T>, nodata: Option<[T; 3]>) -> Vec<bool
 }
 
 /// Scale the bands that are rendered. Return the number of them, too.
-fn scale_samples<T: Sample>(pixels: Pixels<T>, range: ValueRange) -> (usize, Vec<u8>) {
+fn scale_samples<T: Sample>(
+    pixels: Pixels<T>,
+    range: ValueRange,
+    is_inverted: bool,
+) -> (usize, Vec<u8>) {
     let alpha_range = ValueRange {
         min: 0.0,
         max: T::OPAQUE,
     };
-    let scale = |v: &T| range.scale(v.to_f64());
+    let scale = |v: &T| {
+        let scaled = range.scale(v.to_f64());
+        if is_inverted { 255 - scaled } else { scaled }
+    };
     let stride = pixels.color_band_count() + usize::from(pixels.alpha.is_some());
     if stride == pixels.stride && pixels.alpha.is_none() {
         // All samples are color.
@@ -327,7 +414,7 @@ fn scale_samples<T: Sample>(pixels: Pixels<T>, range: ValueRange) -> (usize, Vec
     (stride, scaled)
 }
 
-/// Convert a chunk of `size` pixels that was read with [`read_chunk()`].
+/// Convert a chunk of `size` pixels that was read with [`SampleFormat::read_chunk()`].
 pub(super) fn convert_chunk(
     chunk: DecodingResult,
     size: (usize, usize),
@@ -341,13 +428,13 @@ pub(super) fn convert_chunk(
             }
             // Alpha doesn't matter for nodata.
             let pixels = Pixels::new(&data, size, None);
-            let mask = nodata_mask(pixels, conversion.nodata.and_then(nodata_as));
+            let mask = nodata_mask(pixels, format.nodata(conversion.nodata));
             (pixels.stride, data, mask)
         }
         chunk => with_samples!(chunk, samples => {
             let pixels = Pixels::new(&samples, size, format.alpha);
-            let (stride, data) = scale_samples(pixels, conversion.range);
-            (stride, data, nodata_mask(pixels, conversion.nodata.and_then(nodata_as)))
+            let (stride, data) = scale_samples(pixels, conversion.range, format.is_inverted);
+            (stride, data, nodata_mask(pixels, format.nodata(conversion.nodata)))
         }),
     };
     ChunkData {
@@ -383,6 +470,8 @@ fn value_range_of_pixels<T: Sample>(pixels: Pixels<T>, nodata: Option<[T; 3]>) -
 /// Choose the nodata value: `cli_nodata` if provided, otherwise the one of the GDAL_NODATA tags
 /// (only when all sources agree on a single value).
 ///
+/// It is not rounded to the sample types. That depends on the source.
+///
 /// `sources` are the tag and the sample type of each source.
 pub(super) fn resolve_nodata(
     cli_nodata: Option<NoDataSpec>,
@@ -391,36 +480,41 @@ pub(super) fn resolve_nodata(
     if let Some(nodata) = cli_nodata {
         if !sources
             .iter()
-            .any(|&(_, sample_type)| nodata_for_type(nodata, sample_type).is_some())
+            .any(|&(_, sample_type)| nodata_fits(nodata, sample_type))
         {
             return Err("--nodata does not fit the sample type of any input file".into());
         }
         return Ok(Some(nodata));
     }
 
-    let mut resolved = None;
+    let mut tags = Vec::with_capacity(sources.len());
     for &(tag, sample_type) in sources {
         let value = tag.unwrap_or_default().trim();
-        let nodata = match parse_nodata(Some(value)) {
-            Ok(None) => continue,
-            Ok(Some(nodata)) => nodata_for_type(nodata, sample_type),
-            Err(_) => None,
-        };
-        let Some(nodata) = nodata else {
-            eprintln!("Warning: ignoring unsupported GDAL_NODATA value `{value}`");
-            continue;
-        };
-        if *resolved.get_or_insert(nodata) != nodata {
-            return Err(
-                "conflicting GDAL_NODATA values across input sources; please specify --nodata"
-                    .into(),
-            );
+        match parse_nodata(Some(value)) {
+            Ok(None) => {}
+            Ok(Some(nodata)) if nodata_fits(nodata, sample_type) => {
+                tags.push((nodata, sample_type))
+            }
+            _ => eprintln!("Warning: ignoring unsupported GDAL_NODATA value `{value}`"),
         }
     }
-    if resolved.is_some() {
-        println!("Using GDAL_NODATA value from source(s)");
+    // The same value can be written with a different precision, so take the most precise one.
+    let precision = |sample_type| match sample_type {
+        DecodingSampleType::F16 => 0,
+        DecodingSampleType::F32 => 1,
+        DecodingSampleType::F64 => 2,
+        _ => 3,
+    };
+    let Some(&(nodata, _)) = tags.iter().max_by_key(|(_, t)| precision(*t)) else {
+        return Ok(None);
+    };
+    if !tags.iter().all(|&(tag, t)| is_same_nodata(nodata, tag, t)) {
+        return Err(
+            "conflicting GDAL_NODATA values across input sources; please specify --nodata".into(),
+        );
     }
-    Ok(resolved)
+    println!("Using GDAL_NODATA value from source(s)");
+    Ok(Some(nodata))
 }
 
 /// Choose the range of values to scale to 8 bits: `cli_range` if provided, otherwise the minimum
@@ -462,10 +556,10 @@ pub(super) fn resolve_range(
     let range = decoders
         .map_chunks(&keys, |decoder, key| {
             let format = &sources[key.source_idx].format;
-            let (chunk, size) = read_chunk(decoder, key.chunk_idx)?;
+            let (chunk, size) = format.read_chunk(decoder, key.chunk_idx)?;
             Ok(with_samples!(chunk, samples => value_range_of_pixels(
                 Pixels::new(&samples, size, format.alpha),
-                nodata.and_then(nodata_as),
+                format.nodata(nodata),
             )))
         })?
         .into_iter()
@@ -500,6 +594,7 @@ mod tests {
             sample_type: DecodingSampleType::U8,
             is_ycbcr: false,
             alpha,
+            is_inverted: false,
         };
         convert_chunk(chunk, size, &format, conversion)
     }
@@ -530,36 +625,72 @@ mod tests {
 
     #[test]
     fn nodata_must_fit_the_sample_type() {
-        let fits = |v, t| nodata_for_type(NoDataSpec([v; 3]), t).is_some();
+        use DecodingSampleType::*;
         for (value, sample_type, expected) in [
-            (255.0, DecodingSampleType::U8, true),
-            (256.0, DecodingSampleType::U8, false),
-            (-9999.0, DecodingSampleType::U8, false),
-            (0.5, DecodingSampleType::U8, false),
-            (f64::NAN, DecodingSampleType::U8, false),
-            (65535.0, DecodingSampleType::U16, true),
-            (65535.0, DecodingSampleType::I16, false),
-            (-32768.0, DecodingSampleType::I16, true),
-            (0.5, DecodingSampleType::F32, true),
-            (f64::NAN, DecodingSampleType::F32, true),
-            (f64::MIN, DecodingSampleType::F32, false),
-            (f64::MIN, DecodingSampleType::F64, true),
+            ("255", U8, true),
+            ("256", U8, false),
+            ("-9999", U8, false),
+            ("0.5", U8, false),
+            ("nan", U8, false),
+            ("65535", U16, true),
+            ("65535", I16, false),
+            ("-32768", I16, true),
+            ("18446744073709551615", U64, true),
+            ("18446744073709551616", U64, false),
+            ("0.5", F32, true),
+            ("nan", F32, true),
+            ("-1.7976931348623157e+308", F32, false),
+            ("-1.7976931348623157e+308", F64, true),
+            ("-3.4028234663852886e+38", F16, true),
         ] {
             assert_eq!(
-                fits(value, sample_type),
+                nodata_fits(nodata(value), sample_type),
                 expected,
                 "{value} {sample_type:?}"
             );
         }
+    }
 
-        // Different ways to write f32::MIN
-        let parse = |v: &str| {
-            let spec = crate::resample::parse_nodata(Some(v)).unwrap().unwrap();
-            nodata_for_type(spec, DecodingSampleType::F32)
+    #[test]
+    fn nodata_is_compared_as_it_is_stored() {
+        use DecodingSampleType::*;
+        for (a, b, sample_type, expected) in [
+            // Different ways to write f32::MIN
+            ("-3.40282347e+38", "-3.4028234663852886e+38", F32, true),
+            ("-3.40282347e+38", "-3.4028234663852886e+38", F64, false),
+            ("nan", "NaN", F32, true),
+            ("nan", "0", F32, false),
+            ("-9999", "-10000", F16, true),
+            ("-9999", "-10000", F32, false),
+            // The same as f64
+            ("-9007199254740993", "-9007199254740992", I64, false),
+        ] {
+            assert_eq!(
+                is_same_nodata(nodata(a), nodata(b), sample_type),
+                expected,
+                "{a} {b} {sample_type:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nodata_is_rounded_to_the_sample_type() {
+        let mask = |value, chunk| {
+            let conversion = SampleConversion {
+                nodata: Some(nodata(value)),
+                range: range(0.0, 1.0),
+            };
+            convert(chunk, (2, 1), None, &conversion).nodata_mask
         };
-        assert_eq!(parse("-3.40282347e+38"), parse("-3.4028234663852886e+38"));
-        assert_eq!(parse("nan"), parse("NaN"));
-        assert_ne!(parse("nan"), parse("0"));
+        let f16s = |values: [f64; 2]| DecodingResult::F16(values.map(f16::from_f64).to_vec());
+        // GDAL converts these values in the same way.
+        assert_eq!(mask("-9999", f16s([-10000.0, 1.0])), [true, false]);
+        let f32_min = "-3.4028234663852886e+38";
+        assert_eq!(mask(f32_min, f16s([-65504.0, 1.0])), [true, false]);
+        // f64 can't have this integer.
+        let value = -9007199254740993;
+        let chunk = DecodingResult::I64(vec![value, value + 1]);
+        assert_eq!(mask(&value.to_string(), chunk), [true, false]);
     }
 
     #[test]
@@ -714,21 +845,32 @@ mod tests {
 
     #[test]
     fn nodata_tags_must_agree() {
-        use DecodingSampleType::{F32, F64, I16, U8};
+        use DecodingSampleType::{F16, F32, F64, I16, I64, U8};
         let resolve = |tags: &[(&'static str, DecodingSampleType)]| {
             let tags: Vec<_> = tags
                 .iter()
                 .map(|&(tag, sample_type)| (Some(tag), sample_type))
                 .collect();
-            resolve_nodata(None, &tags).map(|nodata| nodata.map(|nodata| nodata.0[0]))
+            resolve_nodata(None, &tags).map(|nodata| nodata.map(|nodata| nodata.0[0].float))
         };
         assert_eq!(resolve(&[("", U8)]).unwrap(), None);
         assert_eq!(resolve(&[("0", U8), ("0.0", F32)]).unwrap(), Some(0.0));
         // Values that a file can't have are ignored.
         assert_eq!(resolve(&[("-9999", U8), ("0", U8)]).unwrap(), Some(0.0));
         // The same value with a different precision
-        let tags = [("-3.40282347e+38", F32), ("-3.4028234663852886e+38", F64)];
-        assert_eq!(resolve(&tags).unwrap(), Some(f64::from(f32::MIN)));
+        for (tags, expected) in [
+            (
+                [("-3.40282347e+38", F32), ("-3.4028234663852886e+38", F64)],
+                f64::from(f32::MIN),
+            ),
+            ([("-9999.9", F32), ("-9999.9", F64)], -9999.9),
+            ([("-9999.9", F64), ("-9999.900390625", F32)], -9999.9),
+            ([("-9999", F16), ("-9999", F32)], -9999.0),
+        ] {
+            assert_eq!(resolve(&tags).unwrap(), Some(expected), "{tags:?}");
+        }
+        let tags = [("-9007199254740993", I64), ("-9007199254740993", F64)];
+        assert!(resolve(&tags).is_ok());
         assert!(
             resolve(&[("nan", F32), ("nan", F64)])
                 .unwrap()
@@ -736,5 +878,6 @@ mod tests {
                 .is_nan()
         );
         assert!(resolve(&[("-9999", I16), ("-32768", I16)]).is_err());
+        assert!(resolve(&[("-9999", F32), ("-9999.9", F64)]).is_err());
     }
 }
