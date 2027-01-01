@@ -732,7 +732,7 @@ fn read_layout(decoder: &mut SourceDecoder) -> Result<ChunkLayout, Box<dyn std::
 
 #[cfg(test)]
 mod tests {
-    use super::render::pixel_step_denom;
+    use super::render::pixel_center;
     use super::source::TAG_YCBCR_COEFFICIENTS;
     use super::*;
     use crate::resample::{Crs, GeoTransform, Pt, WORLD_WIDTH};
@@ -982,7 +982,7 @@ mod tests {
                         }
                         // Near the ends, the resampling differs: bilinear weights are
                         // renormalized there.
-                        let u = (i % TILE_SIZE) as f64 / pixel_step_denom();
+                        let u = pixel_center(i % TILE_SIZE);
                         let lon = (f64::from(tile.1) + u) * 360.0 / f64::from(1 << tile.0) - 180.0;
                         let from_end = |end: f64| {
                             let d = (lon - end).rem_euclid(360.0);
@@ -1023,13 +1023,13 @@ mod tests {
                 Resampling::Bilinear,
             );
             let bounds = tile_bounds_webmerc(tile.0, tile.1, tile.2);
-            let step = (bounds.ur.x - bounds.ul.x) / render::pixel_step_denom();
+            let size = bounds.ur.x - bounds.ul.x;
             let mut compared = 0;
             // Every 7th pixel is enough and faster.
             for (i, got) in got.as_chunks::<4>().0.iter().enumerate().step_by(7) {
                 let (row, column) = (i / TILE_SIZE, i % TILE_SIZE);
-                let x = bounds.ul.x + column as f64 * step;
-                let y = bounds.ul.y - row as f64 * step;
+                let x = bounds.ul.x + pixel_center(column) * size;
+                let y = bounds.ul.y - pixel_center(row) * size;
                 let p = source_crs
                     .web_mercator_to_crs(x, y)
                     .map(|(x, y)| inverse.apply(Pt { x, y }))
@@ -1372,7 +1372,7 @@ mod tests {
         // 11.25E..22.5E, 0N..11.2N
         let (z, x, y) = (5, 17, 15);
         let bounds = tile_bounds_webmerc(z, x, y);
-        let px_size = (bounds.ur.x - bounds.ul.x) / render::pixel_step_denom();
+        let px_size = (bounds.ur.x - bounds.ul.x) / TILE_SIZE as f64;
         // The raster type matters only for the mapping, which all methods share.
         for (is_point, resamplings) in [
             (
@@ -1397,8 +1397,8 @@ mod tests {
                 let row = (0..TILE_SIZE)
                     .find(|j| out[j * TILE_SIZE * 4 + 1] >= 128)
                     .unwrap();
-                let x = bounds.ul.x + (col as f64 - 0.5) * px_size;
-                let y = bounds.ul.y - (row as f64 - 0.5) * px_size;
+                let x = bounds.ul.x + col as f64 * px_size;
+                let y = bounds.ul.y - row as f64 * px_size;
                 let (lon, lat) = web_mercator_to_lonlat(x, y);
                 // About 1 output pixel. The reprojection error is up to 0.125 of it.
                 assert!(
@@ -1411,9 +1411,7 @@ mod tests {
 
     #[test]
     fn nearest_has_no_gap_on_the_edges_of_a_raster() {
-        // The outermost output pixels are exactly on the edges of the raster, except for the
-        // ones at 85N and 85S. Only nearest can miss them, because the other methods read the
-        // pixels on both sides.
+        // The edges of the raster are the edges of the tile, except for the ones at 90N and 90S.
         for is_point in [false, true] {
             for (origin, tile) in [((-180.0, 90.0), (1, 0, 0)), ((0.0, 0.0), (1, 1, 1))] {
                 let raster =
