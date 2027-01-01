@@ -3,7 +3,7 @@ mod decoders;
 mod render;
 mod source;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -20,7 +20,7 @@ use crate::resample::{
     tile_mapping_in_georef_raster, web_mercator_to_lonlat, webmerc_to_tile, zoom_for_tile_size,
 };
 
-use self::cache::{ChunkData, ChunkKey};
+use self::cache::{ChunkData, ChunkKey, ChunkMap};
 use self::decoders::{DecoderPool, SourceDecoder};
 use self::render::{render_tile_chunked, source_margin};
 use self::source::{
@@ -247,7 +247,6 @@ fn read_chunk(
     };
     Ok(ChunkData {
         width,
-        height,
         stride,
         data,
     })
@@ -259,15 +258,15 @@ fn read_chunk(
 /// no longer needed are dropped first, so that both batches are never in memory at once.
 fn read_chunks(
     needed_chunks: &HashSet<ChunkKey>,
-    previous: HashMap<ChunkKey, ChunkData>,
+    previous: ChunkMap,
     decoders: &DecoderPool,
-) -> Result<HashMap<ChunkKey, ChunkData>, Box<dyn std::error::Error>> {
+) -> Result<ChunkMap, Box<dyn std::error::Error>> {
     let mut chunk_map = previous;
-    chunk_map.retain(|key, _| needed_chunks.contains(key));
+    chunk_map.retain(|key| needed_chunks.contains(key));
 
     let mut missing: Vec<ChunkKey> = needed_chunks
         .iter()
-        .filter(|key| !chunk_map.contains_key(key))
+        .filter(|key| chunk_map.get(key).is_none())
         .copied()
         .collect();
     missing.sort_unstable_by_key(|key| (key.source_idx, key.chunk_idx));
@@ -553,7 +552,7 @@ pub fn convert(
     let mut ready_by_write_idx = vec![None::<Option<Vec<u8>>>; total_tiles];
     let mut render_error: Option<String> = None;
     let mut reported_bucket = 0usize;
-    let mut chunk_map = HashMap::new();
+    let mut chunk_map = ChunkMap::default();
 
     for batch in render_jobs.chunks(BATCH_SIZE) {
         // Phase 1: Compute chunk requirements for all tiles in this batch (rayon).
@@ -924,7 +923,7 @@ mod tests {
         let parts = source_parts(std::slice::from_ref(&spec)).unwrap();
         let (chunks, selected) =
             compute_chunk_requirements(tile, std::slice::from_ref(&spec), &parts, resampling);
-        let chunk_map = read_chunks(&chunks, HashMap::new(), &decoders).unwrap();
+        let chunk_map = read_chunks(&chunks, ChunkMap::default(), &decoders).unwrap();
         std::fs::remove_file(path).unwrap();
         let mut out = Vec::new();
         render_tile_chunked(
@@ -1166,8 +1165,10 @@ mod tests {
         let (decoders, layouts) = open_sources(vec![path]).unwrap();
         let keys: Vec<_> = all_chunk_keys(&layouts[0]).collect();
         let needed = keys.iter().copied().collect();
-        let mut chunks = read_chunks(&needed, HashMap::new(), &decoders).unwrap();
-        keys.iter().map(|k| chunks.remove(k).unwrap()).collect()
+        let chunks = read_chunks(&needed, ChunkMap::default(), &decoders).unwrap();
+        keys.iter()
+            .map(|key| chunks.get(key).unwrap().clone())
+            .collect()
     }
 
     #[test]
@@ -1196,11 +1197,19 @@ mod tests {
             .collect();
         assert_eq!(needed.len(), 2 * (160 - 23));
 
-        let chunks = read_chunks(&needed, HashMap::new(), &decoders).unwrap();
-        assert_eq!(chunks.len(), needed.len());
-        for key in &needed {
-            let expected = [key.chunk_idx as u8, 0, key.source_idx as u8 * 100].repeat(3);
-            assert_eq!(chunks[key].data, expected, "{key:?}");
+        let chunks = read_chunks(&needed, ChunkMap::default(), &decoders).unwrap();
+        for source_idx in 0..2 {
+            for chunk_idx in 0..160 {
+                let key = ChunkKey {
+                    source_idx,
+                    chunk_idx,
+                };
+                let expected = needed
+                    .contains(&key)
+                    .then(|| [chunk_idx as u8, 0, source_idx as u8 * 100].repeat(3));
+                let data = chunks.get(&key).map(|chunk| chunk.data.clone());
+                assert_eq!(data, expected, "{key:?}");
+            }
         }
     }
 
@@ -1216,7 +1225,6 @@ mod tests {
         let previous = [0, 1].map(|chunk_idx| {
             let chunk = ChunkData {
                 width: 1,
-                height: 1,
                 stride: 3,
                 data: vec![200; 3],
             };
@@ -1224,10 +1232,12 @@ mod tests {
         });
         let needed = HashSet::from([key(1), key(2)]);
 
-        let chunks = read_chunks(&needed, previous.into(), &decoders).unwrap();
-        assert_eq!(chunks.len(), 2);
-        assert_eq!(chunks[&key(1)].data, [200; 3]);
-        assert_eq!(chunks[&key(2)].data, [2; 3]);
+        let previous = ChunkMap::from_iter(previous);
+        let chunks = read_chunks(&needed, previous, &decoders).unwrap();
+        let data = |chunk_idx| chunks.get(&key(chunk_idx)).map(|chunk| &chunk.data[..]);
+        assert_eq!(data(0), None);
+        assert_eq!(data(1), Some(&[200; 3][..]));
+        assert_eq!(data(2), Some(&[2; 3][..]));
     }
 
     #[test]
@@ -1237,7 +1247,7 @@ mod tests {
         let needed = all_chunk_keys(&layouts[0]).collect();
         std::fs::write(&raster.0, []).unwrap();
 
-        let err = read_chunks(&needed, HashMap::new(), &decoders)
+        let err = read_chunks(&needed, ChunkMap::default(), &decoders)
             .err()
             .unwrap()
             .to_string();
@@ -1265,7 +1275,7 @@ mod tests {
         assert_eq!(chunks.len(), expected.len());
         for (i, (chunk, expected)) in chunks.iter().zip(expected).enumerate() {
             assert_eq!(chunk.width, if i % 2 == 0 { 16 } else { 8 });
-            assert_eq!((chunk.height, chunk.stride), (16, 3));
+            assert_eq!((chunk.data.len() / chunk.width, chunk.stride), (16 * 3, 3));
             for px in chunk.data.as_chunks::<3>().0 {
                 let is_close = px.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2);
                 assert!(is_close, "tile {i}: {px:?} != {expected:?}");
@@ -1351,7 +1361,7 @@ mod tests {
             if all_chunks {
                 chunks = all_chunk_keys(&layouts[0]).collect();
             }
-            let chunk_map = read_chunks(&chunks, HashMap::new(), &decoders).unwrap();
+            let chunk_map = read_chunks(&chunks, ChunkMap::default(), &decoders).unwrap();
             let mut samplers = make_samplers(&specs);
             let mut out = Vec::new();
             render_tile_chunked(
