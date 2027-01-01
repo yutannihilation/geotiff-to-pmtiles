@@ -6,6 +6,7 @@ use tiff::tags::Tag;
 
 use super::cache::{ChunkKey, ChunkMap, PixelRow};
 use super::samples::SampleFormat;
+use crate::resample::NoDataSpec;
 
 pub(super) const TAG_YCBCR_COEFFICIENTS: Tag = Tag::Unknown(529);
 
@@ -50,6 +51,8 @@ impl ChunkLayout {
 pub(super) struct SourceFile {
     pub(super) layout: ChunkLayout,
     pub(super) format: SampleFormat,
+    /// Value of transparent pixels.
+    pub(super) nodata: Option<NoDataSpec>,
 }
 
 /// Return an error if the image is YCbCr of a kind that [`ycbcr_to_rgb()`] can't convert.
