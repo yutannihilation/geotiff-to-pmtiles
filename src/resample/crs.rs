@@ -187,11 +187,6 @@ impl Crs {
         self.wraps_longitudes
     }
 
-    /// Central meridian of the projection as `x` in Web Mercator.
-    pub(crate) fn central_meridian(&self) -> f64 {
-        EARTH_RADIUS * (self.proj.longitude_of_origin() + self.proj.from_greenwich())
-    }
-
     /// A message to show to the user if an approximate datum shift is used.
     pub(crate) fn approximate_shift_note(&self) -> Option<String> {
         let ApproximateShift { datum_name, shift } = self.approximate_shift.as_ref()?;
@@ -385,7 +380,7 @@ fn has_datum_shift(proj_string: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resample::ORIGIN_SHIFT as EDGE;
+    use crate::resample::types::ORIGIN_SHIFT as EDGE;
 
     /// Expected values are from PROJ 9.8.1.
     #[test]

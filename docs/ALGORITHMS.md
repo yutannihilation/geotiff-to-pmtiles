@@ -37,14 +37,14 @@ CRS is read from `GeoKeyDirectoryTag`; when missing, `--src-crs` is required.
   continuous bounds, the edge of the raster is followed in 64 steps per side, and each
   longitude is moved by a multiple of 360° to be closest to the previous one. The path is
   slightly inside of the edge, because the longitude jumps by 180° at a pole on the edge.
-  Tile bounds are
-  not moved back for these CRSs, and a source is used only once per tile.
+  Tile bounds are not moved back for these CRSs, and a source is used only once per tile.
 - A raster that contains a pole (e.g. EPSG:3031) has no such continuous range. Its bounds are
   the whole width of the world and reach to the pole. The same applies if the range is 360°
   or more.
 - An excess of half a pixel or less is not a part of its own.
-- The base zoom is chosen from the extent before the split, so a small raster across the
-  antimeridian doesn't start at z0.
+- The base zoom and the center are chosen from the smallest arc around the world that contains
+  all parts, so data across the antimeridian doesn't start at z0, whether it is in one file or
+  in several ones, and however their longitudes are written.
 - The bounds in the PMTiles header can't cross the antimeridian. They are -180° to 180° if a
   source does.
 

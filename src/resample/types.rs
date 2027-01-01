@@ -26,6 +26,92 @@ pub(crate) fn lerp(a: Pt, b: Pt, t: f64) -> Pt {
     }
 }
 
+/// Axis-aligned bounds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Bounds {
+    pub(crate) min_x: f64,
+    pub(crate) min_y: f64,
+    pub(crate) max_x: f64,
+    pub(crate) max_y: f64,
+}
+
+impl Bounds {
+    pub(crate) const EMPTY: Self = Self {
+        min_x: f64::INFINITY,
+        min_y: f64::INFINITY,
+        max_x: f64::NEG_INFINITY,
+        max_y: f64::NEG_INFINITY,
+    };
+
+    pub(crate) fn of_points(points: impl IntoIterator<Item = Pt>) -> Self {
+        points.into_iter().fold(Self::EMPTY, |bounds, p| {
+            bounds.union(Self {
+                min_x: p.x,
+                min_y: p.y,
+                max_x: p.x,
+                max_y: p.y,
+            })
+        })
+    }
+
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            min_x: self.min_x.min(other.min_x),
+            min_y: self.min_y.min(other.min_y),
+            max_x: self.max_x.max(other.max_x),
+            max_y: self.max_y.max(other.max_y),
+        }
+    }
+
+    pub(crate) fn intersects(&self, tile: &TileBounds) -> bool {
+        tile.ul.x <= self.max_x
+            && tile.lr.x >= self.min_x
+            && tile.lr.y <= self.max_y
+            && tile.ul.y >= self.min_y
+    }
+
+    /// Split bounds in Web Mercator, which can be outside of the world, and move the parts
+    /// into the world. Returns them with the distance to move them back. A part up to
+    /// `tolerance` wide at the west or east end is dropped.
+    pub(crate) fn split_at_antimeridian(self, tolerance: f64) -> impl Iterator<Item = (f64, Self)> {
+        let first = ((self.min_x + tolerance + ORIGIN_SHIFT) / WORLD_WIDTH).floor() as i64;
+        let last = ((self.max_x - tolerance + ORIGIN_SHIFT) / WORLD_WIDTH).ceil() as i64 - 1;
+        // `last` can be less than `first` if the tolerance is half of the width or more
+        (first..=last.max(first)).map(move |world| {
+            let x_shift = world as f64 * WORLD_WIDTH;
+            let part = Self {
+                min_x: (self.min_x - x_shift).max(-ORIGIN_SHIFT),
+                max_x: (self.max_x - x_shift).min(ORIGIN_SHIFT),
+                ..self
+            };
+            (x_shift, part)
+        })
+    }
+}
+
+/// West and east end of the smallest arc around the world that contains all `bounds`,
+/// which are in Web Mercator and inside of the world. The east end is beyond the
+/// antimeridian if the arc crosses it.
+pub(crate) fn smallest_arc(bounds: impl IntoIterator<Item = Bounds>) -> (f64, f64) {
+    let mut ranges: Vec<_> = bounds.into_iter().map(|b| (b.min_x, b.max_x)).collect();
+    ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let west = ranges.iter().map(|r| r.0).fold(f64::INFINITY, f64::min);
+    let east = ranges.iter().map(|r| r.1).fold(f64::NEG_INFINITY, f64::max);
+
+    // The arc is what the largest gap leaves. Start with the gap at the antimeridian.
+    let mut arc = (west, east);
+    let mut reached = west;
+    for (min_x, max_x) in ranges {
+        let other = (min_x, reached + WORLD_WIDTH);
+        // A metre is less than any gap that matters, but more than rounding errors
+        if other.1 - other.0 < arc.1 - arc.0 - 1.0 {
+            arc = other;
+        }
+        reached = reached.max(max_x);
+    }
+    arc
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum GeoTransform {
     TiePointAndPixelScale {
@@ -175,6 +261,7 @@ pub(crate) struct SourceMetadata {
 
 pub(crate) fn zoom_for_tile_size(required_size: f64) -> u8 {
     const MAX_ZOOM: u8 = 24;
+
     // Search from fine -> coarse and return first zoom whose tile edge can cover required size.
     for z in (0..=MAX_ZOOM).rev() {
         let tile_size = WORLD_WIDTH / (1_u32 << z) as f64;
@@ -437,25 +524,9 @@ impl TileMapping {
         lerp(left, right, lu)
     }
 
-    /// Axis-aligned bounding box `(min_x, min_y, max_x, max_y)` of all usable
-    /// cells in source pixel space.
-    pub(crate) fn bbox(&self) -> (f64, f64, f64, f64) {
-        self.usable_cells().flatten().fold(
-            (
-                f64::INFINITY,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                f64::NEG_INFINITY,
-            ),
-            |(min_x, min_y, max_x, max_y), p| {
-                (
-                    min_x.min(p.x),
-                    min_y.min(p.y),
-                    max_x.max(p.x),
-                    max_y.max(p.y),
-                )
-            },
-        )
+    /// Axis-aligned bounding box of all usable cells in source pixel space.
+    pub(crate) fn bbox(&self) -> Bounds {
+        Bounds::of_points(self.usable_cells().flatten())
     }
 }
 
@@ -502,6 +573,30 @@ mod tests {
 
     fn assert_close(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-9, "{a} != {b}");
+    }
+
+    #[test]
+    fn smallest_arc_crosses_the_antimeridian_if_shorter() {
+        let arc = |ranges: &[(f64, f64)]| {
+            let x = |lon: f64| lon / 360.0 * WORLD_WIDTH;
+            let bounds = ranges.iter().map(|(west, east)| Bounds {
+                min_x: x(*west),
+                max_x: x(*east),
+                ..Bounds::EMPTY
+            });
+            let (west, east) = smallest_arc(bounds);
+            let deg = |x: f64| (x / WORLD_WIDTH * 360.0 * 1e6).round() / 1e6;
+            (deg(west), deg(east))
+        };
+        assert_eq!(arc(&[(10.0, 20.0)]), (10.0, 20.0));
+        assert_eq!(arc(&[(0.0, 10.0), (-10.0, 0.0)]), (-10.0, 10.0));
+        assert_eq!(arc(&[(170.0, 180.0), (-180.0, -170.0)]), (170.0, 190.0));
+        assert_eq!(arc(&[(-170.0, -160.0), (150.0, 160.0)]), (150.0, 200.0));
+        // The second range is inside of the first.
+        assert_eq!(arc(&[(-90.0, 90.0), (-80.0, -70.0)]), (-90.0, 90.0));
+        // The whole world, also with a rounding error at the seam
+        assert_eq!(arc(&[(-180.0, 180.0)]), (-180.0, 180.0));
+        assert_eq!(arc(&[(1e-9, 180.0), (-180.0, 0.0)]), (-180.0, 180.0));
     }
 
     #[test]
@@ -576,11 +671,10 @@ mod tests {
 
     #[test]
     fn zoom_for_tile_size_respects_bounds() {
-        let world_size = 2.0 * ORIGIN_SHIFT;
-        assert_eq!(zoom_for_tile_size(world_size), 0);
+        assert_eq!(zoom_for_tile_size(WORLD_WIDTH), 0);
 
-        let tile_size_z10 = world_size / (1_u32 << 10) as f64;
-        let tile_size_z11 = world_size / (1_u32 << 11) as f64;
+        let tile_size_z10 = WORLD_WIDTH / (1_u32 << 10) as f64;
+        let tile_size_z11 = WORLD_WIDTH / (1_u32 << 11) as f64;
         assert_eq!(zoom_for_tile_size(tile_size_z10), 10);
         assert_eq!(zoom_for_tile_size(tile_size_z11 + 1.0), 10);
     }
@@ -617,7 +711,12 @@ mod tests {
         let m = TileMapping::refine(0.125, 512, |u, v| Ok(exact(u, v))).unwrap();
         assert_eq!(m.cells(), 1);
         assert!(dense_max_error(&m, exact) < 1e-9);
-        let (min_x, min_y, max_x, max_y) = m.bbox();
+        let Bounds {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        } = m.bbox();
         assert_close(min_x, 50.0);
         assert_close(max_x, 400.0);
         assert_close(min_y, 20.0);
@@ -697,7 +796,13 @@ mod tests {
             .collect();
         assert_eq!(unusable, [(0, 0), (31, 15), (32, 15), (31, 16), (32, 16)]);
         assert_eq!(m.usable_cells().count(), n * n - 5);
-        assert_eq!(m.bbox(), (0.0, 0.0, 512.0, 512.0));
+        let expected = Bounds {
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: 512.0,
+            max_y: 512.0,
+        };
+        assert_eq!(m.bbox(), expected);
         let p = m.eval(0.3, 0.7);
         assert_close(p.x, 512.0 * 0.3);
         assert_close(p.y, 512.0 * 0.7);
