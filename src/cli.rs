@@ -1,6 +1,8 @@
 use clap::Parser;
 use clap::value_parser;
 
+use crate::convert::ValueRange;
+
 #[derive(Debug, Parser)]
 #[command(name = "geotiff-to-pmtiles")]
 #[command(about = "Convert GeoTIFF to PMTiles with AVIF/PNG image tiles")]
@@ -14,9 +16,12 @@ pub struct Cli {
     /// Source CRS as an EPSG code (e.g. "EPSG:4326") or a PROJ string. Overrides the CRS of the input files.
     #[arg(long)]
     pub src_crs: Option<String>,
-    /// NoData value, e.g. "0" or "255,255,255".
-    #[arg(long)]
+    /// NoData value in the input files, e.g. "0", "-9999" or "255,255,255".
+    #[arg(long, allow_hyphen_values = true)]
     pub nodata: Option<String>,
+    /// Values to map to 0 and 255 in the tiles, e.g. "0,4000". If omitted, it is the minimum and maximum of all input files. Ignored for 8-bit files, which are not scaled.
+    #[arg(long, value_name = "MIN,MAX", allow_hyphen_values = true)]
+    pub range: Option<ValueRange>,
     /// Minimum zoom level. If omitted, it is auto-determined.
     #[arg(long)]
     pub min_zoom: Option<u8>,

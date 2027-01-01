@@ -8,9 +8,10 @@ This document describes the current conversion/resampling strategy used by `geot
 2. Load each raster and georeference transform.
 3. Reproject source edges into Web Mercator (`EPSG:3857`).
 4. Build tile coverage from union extent.
-5. For each tile, build a piecewise-bilinear tile → source raster mapping (see below).
-6. Render a `512x512` RGBA image.
-7. Encode to AVIF or PNG (selected via `--tile-format`) and write into PMTiles.
+5. Unless all inputs are 8-bit, find the range of their values (see below).
+6. For each tile, build a piecewise-bilinear tile → source raster mapping (see below).
+7. Render a `512x512` RGBA image.
+8. Encode to AVIF or PNG (selected via `--tile-format`) and write into PMTiles.
 
 ## Georeferencing Priority
 
@@ -117,10 +118,23 @@ which positions are bilinearly interpolated.
 
 `--nodata` supports:
 
-- grayscale value (`0`)
+- grayscale value (`0`, `-9999`, `nan`)
 - RGB triplet (`255,255,255`)
 
+Without `--nodata`, the `GDAL_NODATA` tags are used if they agree. A value that the sample type of the file can't have (e.g. `-9999` for 8-bit) is ignored with a warning.
+
+Nodata is matched once when a chunk is decoded, with the original samples before they are scaled to 8 bits. Different values can have the same 8-bit value, so matching after scaling would also hit valid pixels. For floats, the nodata value is rounded to the precision of the samples first. NaN has no color, so it is always nodata.
+
 Matched nodata pixels are treated as transparent (`alpha=0`) and excluded from interpolation.
+
+## Scaling to 8 Bits
+
+Unsigned 8-bit samples are used as they are. Samples of all other types are scaled linearly to 0–255 when a chunk is decoded, and everything after that works on 8 bits.
+
+- There is only one range for all chunks, files and color bands. A range per chunk or file would be visible as seams, and a range per band would change the hue.
+- By default, it is the minimum and maximum of all files that are not 8-bit. They are decoded completely before rendering, in parallel. Nodata (also in only some of the bands), infinity, fully transparent pixels, alpha and bands that are not rendered (e.g. near infrared) don't count. Nothing is sampled, so the range is exact, unlike the one of `gdal_translate -scale`.
+- `--range MIN,MAX` skips the scan. The result is the same as with `gdal_translate -ot Byte -scale MIN MAX 0 255`.
+- Alpha is scaled from 0 to the value that GDAL uses for opaque: the maximum for 8-bit and 16-bit types and 255 for larger integers. It is 1 for floats, and larger values are clamped. Only the first band that the file says is alpha (`ExtraSamples`) is used; without one, the pixels are opaque. If there are at least 3 bands before it, they are RGB. Otherwise, the first one is gray.
 
 ## YCbCr Color
 

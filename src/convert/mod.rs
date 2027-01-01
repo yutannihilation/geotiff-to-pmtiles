@@ -1,6 +1,7 @@
 pub(crate) mod cache;
 mod decoders;
 mod render;
+mod samples;
 mod source;
 
 use std::collections::{BTreeSet, HashSet};
@@ -10,23 +11,25 @@ use std::sync::mpsc;
 
 use pmtiles::{Compression, PmTilesWriter, TileCoord, TileId, TileType};
 use rayon::prelude::*;
-use tiff::ColorType;
+use tiff::decoder::ChunkType;
+use tiff::tags::Tag;
 
 use crate::cli::{PngCompression, Resampling, TileFormat};
 use crate::resample::{
-    Bounds, Georef, MAX_REPROJECTION_ERROR_PX, NoDataSpec, ORIGIN_SHIFT, SourceMetadata,
+    Bounds, Georef, MAX_REPROJECTION_ERROR_PX, ORIGIN_SHIFT, SourceMetadata,
     TAG_PLANAR_CONFIGURATION, TILE_SIZE, TileBounds, TileMapping, nearest_x, parse_nodata,
     pixel_width_merc, smallest_arc, source_bounds_merc, tile_bounds_webmerc,
     tile_mapping_in_georef_raster, web_mercator_to_lonlat, webmerc_to_tile, zoom_for_tile_size,
 };
 
-use self::cache::{ChunkData, ChunkKey, ChunkMap};
+use self::cache::{ChunkKey, ChunkMap};
 use self::decoders::{DecoderPool, SourceDecoder};
 use self::render::{render_tile_chunked, source_margin};
-use self::source::{
-    ChunkLayout, ChunkedTiffSampler, SourceSampler, check_ycbcr_support, normalize_decoding_result,
-    ycbcr_to_rgb,
+pub use self::samples::ValueRange;
+use self::samples::{
+    SampleConversion, SampleFormat, convert_chunk, read_chunk, resolve_nodata, resolve_range,
 };
+use self::source::{ChunkLayout, ChunkedTiffSampler, SourceFile, SourceSampler};
 
 /// Default batch size for tile processing. Controls memory: each batch pre-loads
 /// all needed TIFF chunks before rendering.
@@ -36,6 +39,7 @@ const BATCH_SIZE: usize = 256;
 pub struct ConvertOptions<'a> {
     pub src_crs: Option<&'a str>,
     pub nodata: Option<&'a str>,
+    pub range: Option<ValueRange>,
     pub min_zoom: Option<u8>,
     pub max_zoom: Option<u8>,
     pub resampling: Resampling,
@@ -226,32 +230,6 @@ fn compute_chunk_requirements(
     (needed_chunks, selected_sources)
 }
 
-/// Read and decompress a single chunk, and convert it to 8-bit gray or RGB, with or without alpha.
-fn read_chunk(
-    decoder: &mut SourceDecoder,
-    chunk_idx: u32,
-) -> Result<ChunkData, Box<dyn std::error::Error>> {
-    let is_ycbcr = matches!(decoder.colortype(), Ok(ColorType::YCbCr(_)));
-    let result = decoder.read_chunk(chunk_idx)?;
-    let mut data = normalize_decoding_result(result);
-    if is_ycbcr {
-        ycbcr_to_rgb(&mut data);
-    }
-
-    let (width, height) = decoder.chunk_data_dimensions(chunk_idx);
-    let (width, height) = (width as usize, height as usize);
-    let stride = if width == 0 || height == 0 {
-        1
-    } else {
-        (data.len() / (width * height)).max(1)
-    };
-    Ok(ChunkData {
-        width,
-        stride,
-        data,
-    })
-}
-
 /// Read and decompress the needed TIFF chunks in parallel.
 ///
 /// Chunks in `previous`, the result for the previous batch, are reused. The ones that are
@@ -260,6 +238,8 @@ fn read_chunks(
     needed_chunks: &HashSet<ChunkKey>,
     previous: ChunkMap,
     decoders: &DecoderPool,
+    sources: &[SourceFile],
+    conversion: &SampleConversion,
 ) -> Result<ChunkMap, Box<dyn std::error::Error>> {
     let mut chunk_map = previous;
     chunk_map.retain(|key| needed_chunks.contains(key));
@@ -271,38 +251,13 @@ fn read_chunks(
         .collect();
     missing.sort_unstable_by_key(|key| (key.source_idx, key.chunk_idx));
 
-    // Each run is read with one decoder, in the order of the file. There are more runs than
-    // threads to balance the load, but not one per chunk, because strips can be very small.
-    let max_run_len = missing
-        .len()
-        .div_ceil(rayon::current_num_threads() * 8)
-        .max(1);
-    let runs: Vec<&[ChunkKey]> = missing
-        .chunk_by(|a, b| a.source_idx == b.source_idx)
-        .flat_map(|keys| keys.chunks(max_run_len))
-        .collect();
-
-    let chunks = runs
-        .into_par_iter()
-        .map(|run| read_run(run, decoders).map_err(|e| e.to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
-    chunk_map.extend(missing.into_iter().zip(chunks.into_iter().flatten()));
+    let chunks = decoders.map_chunks(&missing, |decoder, key| {
+        let format = &sources[key.source_idx].format;
+        let (chunk, size) = read_chunk(decoder, key.chunk_idx)?;
+        Ok(convert_chunk(chunk, size, format, conversion))
+    })?;
+    chunk_map.extend(missing.into_iter().zip(chunks));
     Ok(chunk_map)
-}
-
-/// Read chunks of a single source in the given order.
-fn read_run(
-    run: &[ChunkKey],
-    decoders: &DecoderPool,
-) -> Result<Vec<ChunkData>, Box<dyn std::error::Error>> {
-    decoders.with_decoder(run[0].source_idx, |decoder| {
-        run.iter()
-            .map(|&ChunkKey { chunk_idx, .. }| {
-                read_chunk(decoder, chunk_idx)
-                    .map_err(|e| format!("failed to read chunk {chunk_idx}: {e}").into())
-            })
-            .collect()
-    })
 }
 
 /// Build SourceSampler instances (layout metadata only, no file handles).
@@ -348,6 +303,7 @@ pub fn convert(
     let ConvertOptions {
         src_crs,
         nodata,
+        range,
         min_zoom: min_zoom_opt,
         max_zoom: max_zoom_opt,
         resampling,
@@ -363,56 +319,21 @@ pub fn convert(
     let sources_meta = crate::resample::load_source_metadata(input, src_crs)?;
     println!("Loaded metadata for {} source file(s)", sources_meta.len());
 
-    // Use CLI --nodata if provided, otherwise fall back to GDAL_NODATA tags
-    // (only when all sources agree on a single value).
-    let nodata = if cli_nodata.is_some() {
-        cli_nodata
-    } else {
-        let mut gdal_specs: HashSet<NoDataSpec> = HashSet::new();
-        for meta in &sources_meta {
-            if let Some(val) = meta.gdal_nodata.as_deref() {
-                let trimmed = val.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                match parse_nodata(Some(trimmed)) {
-                    Ok(Some(spec)) => {
-                        gdal_specs.insert(spec);
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        eprintln!(
-                            "Warning: ignoring unsupported GDAL_NODATA value `{trimmed}`: {e}"
-                        );
-                    }
-                }
-            }
-        }
-
-        match gdal_specs.len() {
-            0 => None,
-            1 => {
-                let spec = gdal_specs.into_iter().next().unwrap();
-                println!("Using GDAL_NODATA value from source(s)");
-                Some(spec)
-            }
-            _ => {
-                return Err(
-                    "conflicting GDAL_NODATA values across input sources; please specify --nodata"
-                        .into(),
-                );
-            }
-        }
-    };
-
     // Open all source TIFFs and compute layouts.
     let source_paths: Vec<_> = sources_meta.iter().map(|m| m.path.clone()).collect();
-    let (decoders, layouts) = open_sources(source_paths)?;
+    let (decoders, sources) = open_sources(source_paths)?;
+
+    let nodata_tags: Vec<_> = sources_meta
+        .iter()
+        .zip(&sources)
+        .map(|(meta, source)| (meta.gdal_nodata.as_deref(), source.format.sample_type))
+        .collect();
+    let nodata = resolve_nodata(cli_nodata, &nodata_tags)?;
 
     let source_specs: Vec<SourceSpec> = sources_meta
         .into_iter()
-        .zip(layouts)
-        .map(|(meta, layout)| SourceSpec::from_meta(meta, layout))
+        .zip(&sources)
+        .map(|(meta, source)| SourceSpec::from_meta(meta, source.layout.clone()))
         .collect();
 
     let source_parts = source_parts(&source_specs)?;
@@ -444,6 +365,11 @@ pub fn convert(
     let center_x = (west + east) / 2.0;
     let (center_lon, _) = web_mercator_to_lonlat(nearest_x(center_x, 0.0), 0.0);
     let center_lat = (min_lat + max_lat) / 2.0;
+
+    let conversion = SampleConversion {
+        nodata,
+        range: resolve_range(range, &sources, &decoders, nodata)?,
+    };
 
     let pmtiles_tile_type = match tile_format {
         TileFormat::Avif => TileType::Avif,
@@ -538,8 +464,8 @@ pub fn convert(
     // --- Batch-based pipeline ---
     //
     //   Phase 1 (rayon thread pool): Compute which TIFF chunks each tile needs
-    //   Phase 2 (rayon thread pool): Read + decompress + normalize all needed chunks, except
-    //     for the ones left from the previous batch
+    //   Phase 2 (rayon thread pool): Read + decompress + convert to 8 bits all needed chunks,
+    //     except for the ones left from the previous batch
     //   Phase 3 (rayon thread pool): Render tiles from pre-loaded chunks + encode (AVIF, WebP, or PNG)
     //   Phase 4 (main thread): Write encoded tiles to PMTiles
 
@@ -596,7 +522,7 @@ pub fn convert(
             .collect();
 
         // Phase 2: Read all needed chunks that the previous batch didn't have (rayon).
-        chunk_map = read_chunks(&batch_chunks, chunk_map, &decoders)?;
+        chunk_map = read_chunks(&batch_chunks, chunk_map, &decoders, &sources, &conversion)?;
 
         // Phase 3: Render tiles in parallel with rayon
         let tx = encoded_tx.clone();
@@ -605,9 +531,7 @@ pub fn convert(
             .map_init(
                 || Vec::with_capacity(TILE_SIZE * TILE_SIZE * 4),
                 |rgba_buf, (job, selected)| {
-                    render_tile_chunked(
-                        &samplers, selected, resampling, nodata, &chunk_map, rgba_buf,
-                    );
+                    render_tile_chunked(&samplers, selected, resampling, &chunk_map, rgba_buf);
                     let result = if rgba_buf.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
                         Ok(None)
                     } else {
@@ -689,20 +613,20 @@ pub fn convert(
     Ok(())
 }
 
-/// Check that all source TIFFs are supported and compute their chunk layouts.
+/// Check that all source TIFFs are supported, and get what is needed to read them.
 fn open_sources(
     paths: Vec<PathBuf>,
-) -> Result<(DecoderPool, Vec<ChunkLayout>), Box<dyn std::error::Error>> {
+) -> Result<(DecoderPool, Vec<SourceFile>), Box<dyn std::error::Error>> {
     let source_count = paths.len();
     let decoders = DecoderPool::new(paths);
-    let layouts = (0..source_count)
-        .map(|source_idx| decoders.with_decoder(source_idx, read_layout))
+    let sources = (0..source_count)
+        .map(|source_idx| decoders.with_decoder(source_idx, read_source))
         .collect::<Result<_, _>>()?;
-    Ok((decoders, layouts))
+    Ok((decoders, sources))
 }
 
-/// Compute the chunk layout of a source, or return an error if it is not supported.
-fn read_layout(decoder: &mut SourceDecoder) -> Result<ChunkLayout, Box<dyn std::error::Error>> {
+/// Get the layout and the sample format of a source, or return an error if it is not supported.
+fn read_source(decoder: &mut SourceDecoder) -> Result<SourceFile, Box<dyn std::error::Error>> {
     let layout = ChunkLayout::from_decoder(decoder)
         .map_err(|e| format!("unsupported TIFF layout (no valid chunk layout): {e}"))?;
 
@@ -716,28 +640,35 @@ fn read_layout(decoder: &mut SourceDecoder) -> Result<ChunkLayout, Box<dyn std::
         return Err("planar TIFF configuration is not supported".into());
     }
 
-    // Reject what `read_chunks()` can't handle before the output file is created.
-    decoder
-        .image_chunk_buffer_layout(0)
-        .map_err(Into::into)
-        .and_then(|_| check_ycbcr_support(decoder))
-        .map_err(|e| {
-            format!(
-                "unsupported pixel format: {e}. Convert it to RGB, e.g. `gdal_translate -co TILED=YES -co COMPRESS=DEFLATE <input> <output>`"
-            )
-        })?;
+    // The `tiff` crate would decode the start of the file instead of the missing chunks.
+    let offsets = decoder.get_tag_u64_vec(match decoder.get_chunk_type() {
+        ChunkType::Strip => Tag::StripOffsets,
+        ChunkType::Tile => Tag::TileOffsets,
+    })?;
+    if offsets.contains(&0) {
+        return Err("sparse TIFF is not supported. Fill the missing tiles or strips, e.g. `gdal_translate -co TILED=YES -co COMPRESS=DEFLATE <input> <output>`".into());
+    }
 
-    Ok(layout)
+    // Reject what `read_chunks()` can't handle before the output file is created.
+    let format = SampleFormat::from_decoder(decoder).map_err(|e| {
+        format!(
+            "unsupported pixel format: {e}. Convert it to RGB, e.g. `gdal_translate -co TILED=YES -co COMPRESS=DEFLATE <input> <output>`"
+        )
+    })?;
+
+    Ok(SourceFile { layout, format })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::cache::ChunkData;
     use super::render::pixel_center;
     use super::source::TAG_YCBCR_COEFFICIENTS;
     use super::*;
     use crate::resample::{Crs, GeoTransform, Pt, WORLD_WIDTH};
-    use tiff::encoder::{Rational, TiffEncoder, colortype};
-    use tiff::tags::Tag;
+    use pmtiles::PmTilesReader;
+    use std::num::NonZeroU64;
+    use tiff::encoder::{Rational, TiffEncoder, TiffValue, colortype};
 
     /// 1° of longitude in Web Mercator metres.
     const DEGREE: f64 = WORLD_WIDTH / 360.0;
@@ -872,6 +803,12 @@ mod tests {
         assert_eq!(part_count(150.0, 10, 315), 2);
     }
 
+    /// 8-bit samples are used as they are.
+    const U8_CONVERSION: SampleConversion = SampleConversion {
+        nodata: None,
+        range: ValueRange::EMPTY,
+    };
+
     /// Path of a temporary file. `name` must be unique among the tests.
     fn temp_tiff_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -902,25 +839,31 @@ mod tests {
             .unwrap()
             .write_image::<colortype::RGB8>(width as u32, height as u32, data)
             .unwrap();
-        let (decoders, layouts) = open_sources(vec![path.clone()]).unwrap();
+        let (decoders, sources) = open_sources(vec![path.clone()]).unwrap();
 
         let spec = SourceSpec {
             width,
             height,
             georef,
-            layout: layouts[0].clone(),
+            layout: sources[0].layout.clone(),
         };
         let parts = source_parts(std::slice::from_ref(&spec)).unwrap();
         let (chunks, selected) =
             compute_chunk_requirements(tile, std::slice::from_ref(&spec), &parts, resampling);
-        let chunk_map = read_chunks(&chunks, ChunkMap::default(), &decoders).unwrap();
+        let chunk_map = read_chunks(
+            &chunks,
+            ChunkMap::default(),
+            &decoders,
+            &sources,
+            &U8_CONVERSION,
+        )
+        .unwrap();
         std::fs::remove_file(path).unwrap();
         let mut out = Vec::new();
         render_tile_chunked(
             &make_samplers(&[spec]),
             &selected,
             resampling,
-            None,
             &chunk_map,
             &mut out,
         );
@@ -1151,10 +1094,17 @@ mod tests {
 
     /// Read all chunks of a file in the order of the index.
     fn read_all_chunks(path: PathBuf) -> Vec<ChunkData> {
-        let (decoders, layouts) = open_sources(vec![path]).unwrap();
-        let keys: Vec<_> = all_chunk_keys(&layouts[0]).collect();
+        let (decoders, sources) = open_sources(vec![path]).unwrap();
+        let keys: Vec<_> = all_chunk_keys(&sources[0].layout).collect();
         let needed = keys.iter().copied().collect();
-        let chunks = read_chunks(&needed, ChunkMap::default(), &decoders).unwrap();
+        let chunks = read_chunks(
+            &needed,
+            ChunkMap::default(),
+            &decoders,
+            &sources,
+            &U8_CONVERSION,
+        )
+        .unwrap();
         keys.iter()
             .map(|key| chunks.get(key).unwrap().clone())
             .collect()
@@ -1164,16 +1114,17 @@ mod tests {
     fn read_chunks_returns_each_chunk_under_its_key() {
         // Chunks of one row. The colors tell the file and the row.
         let rasters = [0, 100].map(|blue| {
-            DegreeRaster::new(
+            DegreeRaster::new::<colortype::RGB8, _>(
                 &format!("keys_{blue}"),
                 false,
                 (0.0, 80.0),
                 (3, 160),
+                None,
                 |_, y| [y as u8, 0, blue],
             )
         });
         let paths = rasters.iter().map(|raster| raster.0.clone()).collect();
-        let decoders = DecoderPool::new(paths);
+        let (decoders, sources) = open_sources(paths).unwrap();
         // Not all rows, and with gaps
         let needed: HashSet<_> = (0..2)
             .flat_map(|source_idx| {
@@ -1186,7 +1137,14 @@ mod tests {
             .collect();
         assert_eq!(needed.len(), 2 * (160 - 23));
 
-        let chunks = read_chunks(&needed, ChunkMap::default(), &decoders).unwrap();
+        let chunks = read_chunks(
+            &needed,
+            ChunkMap::default(),
+            &decoders,
+            &sources,
+            &U8_CONVERSION,
+        )
+        .unwrap();
         for source_idx in 0..2 {
             for chunk_idx in 0..160 {
                 let key = ChunkKey {
@@ -1204,8 +1162,15 @@ mod tests {
 
     #[test]
     fn read_chunks_reuses_the_previous_batch() {
-        let raster = DegreeRaster::new("reuse", false, (0.0, 2.0), (1, 4), |_, y| [y as u8; 3]);
-        let decoders = DecoderPool::new(vec![raster.0.clone()]);
+        let raster = DegreeRaster::new::<colortype::RGB8, _>(
+            "reuse",
+            false,
+            (0.0, 2.0),
+            (1, 4),
+            None,
+            |_, y| [y as u8; 3],
+        );
+        let (decoders, sources) = open_sources(vec![raster.0.clone()]).unwrap();
         let key = |chunk_idx| ChunkKey {
             source_idx: 0,
             chunk_idx,
@@ -1216,6 +1181,7 @@ mod tests {
                 width: 1,
                 stride: 3,
                 data: vec![200; 3],
+                nodata_mask: Vec::new(),
             };
             (key(chunk_idx), chunk)
         });
@@ -1223,7 +1189,7 @@ mod tests {
 
         let mut chunk_map = ChunkMap::default();
         chunk_map.extend(previous);
-        let chunks = read_chunks(&needed, chunk_map, &decoders).unwrap();
+        let chunks = read_chunks(&needed, chunk_map, &decoders, &sources, &U8_CONVERSION).unwrap();
         let data = |chunk_idx| chunks.get(&key(chunk_idx)).map(|chunk| &chunk.data[..]);
         assert_eq!(data(0), None);
         assert_eq!(data(1), Some(&[200; 3][..]));
@@ -1232,15 +1198,28 @@ mod tests {
 
     #[test]
     fn read_chunks_fails_with_the_path_of_a_broken_file() {
-        let raster = DegreeRaster::new("broken", false, (0.0, 2.0), (1, 4), |_, _| [0; 3]);
-        let (decoders, layouts) = open_sources(vec![raster.0.clone()]).unwrap();
-        let needed = all_chunk_keys(&layouts[0]).collect();
+        let raster = DegreeRaster::new::<colortype::RGB8, _>(
+            "broken",
+            false,
+            (0.0, 2.0),
+            (1, 4),
+            None,
+            |_, _| [0; 3],
+        );
+        let (decoders, sources) = open_sources(vec![raster.0.clone()]).unwrap();
+        let needed = all_chunk_keys(&sources[0].layout).collect();
         std::fs::write(&raster.0, []).unwrap();
 
-        let err = read_chunks(&needed, ChunkMap::default(), &decoders)
-            .err()
-            .unwrap()
-            .to_string();
+        let err = read_chunks(
+            &needed,
+            ChunkMap::default(),
+            &decoders,
+            &sources,
+            &U8_CONVERSION,
+        )
+        .err()
+        .unwrap()
+        .to_string();
         assert!(err.starts_with(&raster.0.display().to_string()), "{err}");
     }
 
@@ -1292,23 +1271,25 @@ mod tests {
         }
     }
 
-    /// A georeferenced RGB TIFF of 1 degree per pixel in EPSG:4326, one row per chunk. Its
+    /// A georeferenced TIFF of 1 degree per pixel in EPSG:4326, one row per chunk. Its
     /// upper-left corner is at `origin` for both raster types. Removed when dropped.
     struct DegreeRaster(PathBuf);
 
     impl DegreeRaster {
-        fn new(
+        fn new<C: colortype::ColorType, const N: usize>(
             name: &str,
             is_point: bool,
             origin: (f64, f64),
             size: (u32, u32),
-            pixel: impl Fn(u32, u32) -> [u8; 3],
-        ) -> Self {
+            gdal_nodata: Option<&str>,
+            pixel: impl Fn(u32, u32) -> [C::Inner; N],
+        ) -> Self
+        where
+            [C::Inner]: TiffValue,
+        {
             let path = temp_tiff_path(&format!("{name}_{is_point}"));
             let mut encoder = TiffEncoder::new(File::create(&path).unwrap()).unwrap();
-            let mut image = encoder
-                .new_image::<colortype::RGB8>(size.0, size.1)
-                .unwrap();
+            let mut image = encoder.new_image::<C>(size.0, size.1).unwrap();
             image.rows_per_strip(1).unwrap();
             // The tie point (0, 0) is the corner of the first pixel for PixelIsArea and its
             // center for PixelIsPoint.
@@ -1327,7 +1308,10 @@ mod tests {
                 .unwrap();
             tags.write_tag(Tag::GeoKeyDirectoryTag, geokeys.as_flattened())
                 .unwrap();
-            let data: Vec<u8> = (0..size.1)
+            if let Some(nodata) = gdal_nodata {
+                tags.write_tag(Tag::GdalNodata, nodata).unwrap();
+            }
+            let data: Vec<_> = (0..size.1)
                 .flat_map(|y| (0..size.0).map(move |x| (x, y)))
                 .flat_map(|(x, y)| pixel(x, y))
                 .collect();
@@ -1343,18 +1327,25 @@ mod tests {
             all_chunks: bool,
         ) -> Vec<u8> {
             let meta = crate::resample::read_source_metadata(self.0.clone(), None).unwrap();
-            let (decoders, layouts) = open_sources(vec![self.0.clone()]).unwrap();
-            let specs = [SourceSpec::from_meta(meta, layouts[0].clone())];
+            let (decoders, sources) = open_sources(vec![self.0.clone()]).unwrap();
+            let specs = [SourceSpec::from_meta(meta, sources[0].layout.clone())];
             let parts = source_parts(&specs).unwrap();
             let (mut chunks, selected) =
                 compute_chunk_requirements(tile, &specs, &parts, resampling);
             if all_chunks {
-                chunks = all_chunk_keys(&layouts[0]).collect();
+                chunks = all_chunk_keys(&sources[0].layout).collect();
             }
-            let chunk_map = read_chunks(&chunks, ChunkMap::default(), &decoders).unwrap();
+            let chunk_map = read_chunks(
+                &chunks,
+                ChunkMap::default(),
+                &decoders,
+                &sources,
+                &U8_CONVERSION,
+            )
+            .unwrap();
             let samplers = make_samplers(&specs);
             let mut out = Vec::new();
-            render_tile_chunked(&samplers, &selected, resampling, None, &chunk_map, &mut out);
+            render_tile_chunked(&samplers, &selected, resampling, &chunk_map, &mut out);
             out
         }
     }
@@ -1385,7 +1376,14 @@ mod tests {
             ),
             (true, &[Resampling::Nearest][..]),
         ] {
-            let raster = DegreeRaster::new("edges", is_point, (0.0, 20.0), (30, 20), pixel);
+            let raster = DegreeRaster::new::<colortype::RGB8, _>(
+                "edges",
+                is_point,
+                (0.0, 20.0),
+                (30, 20),
+                None,
+                pixel,
+            );
             for &resampling in resamplings {
                 let out = raster.render((z, x, y), resampling, false);
                 assert!(
@@ -1414,8 +1412,14 @@ mod tests {
         // The edges of the raster are the edges of the tile, except for the ones at 90N and 90S.
         for is_point in [false, true] {
             for (origin, tile) in [((-180.0, 90.0), (1, 0, 0)), ((0.0, 0.0), (1, 1, 1))] {
-                let raster =
-                    DegreeRaster::new("quadrant", is_point, origin, (180, 90), |_, _| [255; 3]);
+                let raster = DegreeRaster::new::<colortype::RGB8, _>(
+                    "quadrant",
+                    is_point,
+                    origin,
+                    (180, 90),
+                    None,
+                    |_, _| [255; 3],
+                );
                 let out = raster.render(tile, Resampling::Nearest, false);
                 let gaps = out
                     .as_chunks::<4>()
@@ -1426,5 +1430,183 @@ mod tests {
                 assert_eq!(gaps, 0, "is_point={is_point} {tile:?}");
             }
         }
+    }
+
+    /// Convert files to one PNG tile with `convert()`, and compare it with `expected`, which
+    /// returns the gray value of a source pixel given by its column and row, or `None` if it is
+    /// nodata. The files together must have 40x40 pixels from 10E to 50E and from 50N to 10N.
+    fn check_converted_tile(
+        rasters: &[DegreeRaster],
+        nodata: Option<&str>,
+        range: Option<&str>,
+        expected: impl Fn(u32, u32) -> Option<u8>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // 0E..90E, 0N..66.5N
+        let (z, x, y) = (2, 2, 1);
+        let input: Vec<_> = rasters
+            .iter()
+            .map(|raster| raster.0.to_str().unwrap().to_string())
+            .collect();
+        let output = rasters[0].0.with_extension("pmtiles");
+        let options = ConvertOptions {
+            src_crs: None,
+            nodata,
+            range: range.map(|range| range.parse().unwrap()),
+            min_zoom: Some(z),
+            max_zoom: Some(z),
+            resampling: Resampling::Nearest,
+            tile_format: TileFormat::Png,
+            avif_quality: 1,
+            avif_speed: 10,
+            png_compression: PngCompression::Fast,
+            webp_quality: 1,
+        };
+        let png = convert(&input, &output, options).and_then(|()| {
+            let archive = PmTilesReader::new_with_path(&output)?;
+            assert_eq!(archive.get_header().n_addressed_tiles(), NonZeroU64::new(1));
+            Ok(archive.get_tile(TileCoord::new(z, x, y)?)?)
+        });
+        let _ = std::fs::remove_file(&output);
+        let png = png?.expect("the tile must exist");
+
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info()?;
+        let mut tile = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut tile)?;
+        assert_eq!(tile.len(), TILE_SIZE * TILE_SIZE * 4);
+
+        let bounds = tile_bounds_webmerc(z, x, y);
+        let size = bounds.ur.x - bounds.ul.x;
+        let mut compared = 0;
+        for (i, px) in tile.as_chunks::<4>().0.iter().enumerate() {
+            let (lon, lat) = web_mercator_to_lonlat(
+                bounds.ul.x + pixel_center(i % TILE_SIZE) * size,
+                bounds.ul.y - pixel_center(i / TILE_SIZE) * size,
+            );
+            let (column, row) = (lon - 10.0, 50.0 - lat);
+            // Rounding errors matter on the edges of source pixels.
+            if [column, row].iter().any(|v| (v - v.round()).abs() < 0.05) {
+                continue;
+            }
+            let is_inside = [column, row].iter().all(|v| (0.0..40.0).contains(v));
+            let gray = is_inside
+                .then(|| expected(column as u32, row as u32))
+                .flatten();
+            let expected = gray.map_or([0; 4], |v| [v, v, v, 255]);
+            assert_eq!(*px, expected, "column {column}, row {row}");
+            compared += usize::from(is_inside);
+        }
+        assert!(compared > 40_000, "{compared}");
+        Ok(())
+    }
+
+    #[test]
+    fn all_chunks_of_all_files_are_scaled_equally() {
+        // Each row is a chunk with its own minimum and maximum. The files are adjacent.
+        let value = |x: u32, y: u32| (y * 1000 + x * 20) as u16;
+        let rasters = [0, 20].map(|first_row| {
+            DegreeRaster::new::<colortype::Gray16, _>(
+                &format!("scaled_{first_row}"),
+                false,
+                (10.0, 50.0 - f64::from(first_row)),
+                (40, 20),
+                None,
+                |x, y| [value(x, y + first_row)],
+            )
+        });
+        for (range, min, max) in [
+            (None, 0.0, f64::from(value(39, 39))),
+            (Some("10000,20000"), 10000.0, 20000.0),
+        ] {
+            check_converted_tile(&rasters, None, range, |x, y| {
+                let t = (f64::from(value(x, y)) - min) / (max - min);
+                Some((t.clamp(0.0, 1.0) * 255.0).round() as u8)
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn nodata_is_matched_by_the_original_value() {
+        // 100 to 139 from west to east, and nodata in the north
+        let raster = |name, nodata_in_file: f32, tag| {
+            DegreeRaster::new::<colortype::Gray32Float, _>(
+                name,
+                false,
+                (10.0, 50.0),
+                (40, 40),
+                tag,
+                move |x, y| {
+                    [if y < 10 {
+                        nodata_in_file
+                    } else {
+                        100.0 + x as f32
+                    }]
+                },
+            )
+        };
+        for (name, nodata_in_file, tag, option) in [
+            ("nodata_tag", -9999.0, Some("-9999"), None),
+            ("nodata_option", -9999.0, None, Some("-9999")),
+            ("nodata_min", f32::MIN, Some("-3.40282347e+38"), None),
+            ("nodata_nan", f32::NAN, Some("nan"), None),
+        ] {
+            let rasters = [raster(name, nodata_in_file, tag)];
+            check_converted_tile(&rasters, option, None, |x, y| {
+                (y >= 10).then_some((f64::from(x) / 39.0 * 255.0).round() as u8)
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn open_sources_rejects_sparse_files() {
+        let raster = DegreeRaster::new::<colortype::Gray8, _>(
+            "sparse",
+            false,
+            (10.0, 50.0),
+            (40, 40),
+            None,
+            |_, _| [7],
+        );
+        let paths = vec![raster.0.clone()];
+        let (decoders, _) = open_sources(paths.clone()).unwrap();
+        let offsets: Vec<u8> = decoders
+            .with_decoder(0, |decoder| Ok(decoder.get_tag_u64_vec(Tag::StripOffsets)?))
+            .unwrap()
+            .into_iter()
+            .flat_map(|offset| (offset as u32).to_ne_bytes())
+            .collect();
+
+        // Remove the second chunk.
+        let mut file = std::fs::read(&raster.0).unwrap();
+        let at = file
+            .windows(offsets.len())
+            .position(|bytes| bytes == offsets)
+            .unwrap();
+        file[at + 4..at + 8].fill(0);
+        std::fs::write(&raster.0, file).unwrap();
+
+        let err = open_sources(paths).err().unwrap().to_string();
+        assert!(err.contains("sparse TIFF"), "{err}");
+    }
+
+    #[test]
+    fn u8_is_not_scaled() {
+        let rasters = [DegreeRaster::new::<colortype::Gray8, _>(
+            "u8",
+            false,
+            (10.0, 50.0),
+            (40, 40),
+            Some("105"),
+            |x, _| [100 + x as u8],
+        )];
+        for range in [None, Some("0,10")] {
+            check_converted_tile(&rasters, None, range, |x, _| {
+                (x != 5).then_some(100 + x as u8)
+            })
+            .unwrap();
+        }
+        let err = check_converted_tile(&rasters, Some("-9999"), None, |_, _| None).unwrap_err();
+        assert!(err.to_string().contains("--nodata"), "{err}");
     }
 }

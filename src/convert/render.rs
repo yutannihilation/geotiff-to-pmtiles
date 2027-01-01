@@ -1,9 +1,9 @@
 use crate::cli::Resampling;
-use crate::resample::{NoDataSpec, TileMapping};
+use crate::resample::TileMapping;
 
 use super::TILE_SIZE;
-use super::cache::ChunkMap;
-use super::source::{RowSegment, SourceSampler, to_rgba};
+use super::cache::{ChunkMap, PixelRow, to_rgba};
+use super::source::{RowSegment, SourceSampler};
 
 /// Per-source sampling position for the current output row, advanced by one
 /// output pixel at a time. The mapping is piecewise bilinear, so the steps are
@@ -32,7 +32,6 @@ pub(super) fn render_tile_chunked(
     sources: &[SourceSampler],
     selected: &[(usize, TileMapping)],
     resampling: Resampling,
-    nodata: Option<NoDataSpec>,
     chunk_map: &ChunkMap,
     out: &mut Vec<u8>,
 ) {
@@ -42,16 +41,16 @@ pub(super) fn render_tile_chunked(
     match resampling {
         Resampling::Nearest => fill_tile(out, selected, |cursors| {
             first_valid(cursors, |c| {
-                sample_nearest_opt(sources, c.source_idx, c.x, c.y, nodata, chunk_map)
+                sample_nearest_opt(sources, c.source_idx, c.x, c.y, chunk_map)
             })
         }),
         Resampling::Bilinear => fill_tile(out, selected, |cursors| {
             first_valid(cursors, |c| {
-                sample_bilinear_opt(sources, c.source_idx, c.x, c.y, nodata, chunk_map)
+                sample_bilinear_opt(sources, c.source_idx, c.x, c.y, chunk_map)
             })
         }),
         Resampling::Average => fill_tile(out, selected, |cursors| {
-            sample_average_multi(sources, cursors, nodata, chunk_map)
+            sample_average_multi(sources, cursors, chunk_map)
         }),
     }
 }
@@ -276,13 +275,8 @@ struct AverageAccum {
 }
 
 impl AverageAccum {
-    /// Add a pixel with the weight `w`. Nothing is added if `px` is empty.
     #[inline(always)]
-    fn add_pixel(&mut self, px: &[u8], w: f64, nodata: Option<NoDataSpec>) {
-        let rgba = to_rgba(px);
-        if px.is_empty() || nodata.is_some_and(|nd| nd.is_nodata(rgba)) {
-            return;
-        }
+    fn add_pixel(&mut self, rgba: [u8; 4], w: f64) {
         let alpha = f64::from(rgba[3]) * w;
         for ch in 0..3 {
             self.rgb[ch] += f64::from(rgba[ch]) * alpha;
@@ -293,43 +287,34 @@ impl AverageAccum {
 
     /// Add pixels that all have the weight `w`.
     #[inline(always)]
-    fn add(&mut self, data: &[u8], stride: usize, w: f64, nodata: Option<NoDataSpec>) {
+    fn add(&mut self, pixels: PixelRow, w: f64) {
         // A constant stride makes the loop much faster.
-        match stride {
-            1 => self.add_pixels(data.as_chunks::<1>().0, w, nodata),
-            2 => self.add_pixels(data.as_chunks::<2>().0, w, nodata),
-            3 => self.add_pixels(data.as_chunks::<3>().0, w, nodata),
-            4 => self.add_pixels(data.as_chunks::<4>().0, w, nodata),
+        match pixels.stride {
+            1 => self.add_pixels::<1>(pixels, w),
+            2 => self.add_pixels::<2>(pixels, w),
+            3 => self.add_pixels::<3>(pixels, w),
+            4 => self.add_pixels::<4>(pixels, w),
             _ => {
-                for px in data.chunks_exact(stride) {
-                    self.add_pixel(px, w, nodata);
+                for (_, px) in pixels.valid_pixels() {
+                    self.add_pixel(px, w);
                 }
             }
         }
     }
 
+    /// `N` is the stride of `pixels`.
     #[inline(always)]
-    fn add_pixels<const N: usize>(
-        &mut self,
-        pixels: &[[u8; N]],
-        w: f64,
-        nodata: Option<NoDataSpec>,
-    ) {
-        // The sums of so many pixels fit in u32: 255 * 255 * 2^16 < 2^32.
-        for pixels in pixels.chunks(1 << 16) {
-            let (mut rgb, mut a, mut count) = ([0_u32; 3], 0_u32, 0_u32);
-            for px in pixels {
-                let px = to_rgba(px);
-                if nodata.is_some_and(|nd| nd.is_nodata(px)) {
-                    continue;
-                }
-                let alpha = u32::from(px[3]);
-                for ch in 0..3 {
-                    rgb[ch] += u32::from(px[ch]) * alpha;
-                }
-                a += alpha;
-                count += 1;
-            }
+    fn add_pixels<const N: usize>(&mut self, mut pixels: PixelRow, w: f64) {
+        while !pixels.is_empty() {
+            // The sums of so many pixels fit in u32: 255 * 255 * 2^16 < 2^32.
+            let (head, rest) = pixels.split_at(1 << 16);
+            pixels = rest;
+            let data = head.data.as_chunks::<N>().0.iter();
+            let (rgb, a, count) = if head.nodata_mask.is_empty() {
+                sum_pixels(data.map(|px| (px, true)))
+            } else {
+                sum_pixels(data.zip(head.nodata_mask).map(|(px, nodata)| (px, !nodata)))
+            };
             for ch in 0..3 {
                 self.rgb[ch] += f64::from(rgb[ch]) * w;
             }
@@ -339,10 +324,30 @@ impl AverageAccum {
     }
 }
 
+/// Sums of RGB with premultiplied alpha and of alpha, and the number of pixels. Each pixel comes
+/// with whether it is valid.
+#[inline(always)]
+fn sum_pixels<'a, const N: usize>(
+    pixels: impl Iterator<Item = (&'a [u8; N], bool)>,
+) -> ([u32; 3], u32, u32) {
+    let (mut rgb, mut a, mut count) = ([0_u32; 3], 0_u32, 0_u32);
+    for (px, is_valid) in pixels {
+        // Without a branch, so that the loop can be vectorized.
+        let is_valid = u32::from(is_valid);
+        let px = to_rgba(px);
+        let alpha = u32::from(px[3]) * is_valid;
+        for ch in 0..3 {
+            rgb[ch] += u32::from(px[ch]) * alpha;
+        }
+        a += alpha;
+        count += is_valid;
+    }
+    (rgb, a, count)
+}
+
 fn sample_average_multi(
     samplers: &[SourceSampler],
     cursors: &[RowSampleCursor],
-    nodata: Option<NoDataSpec>,
     chunk_map: &ChunkMap,
 ) -> [u8; 4] {
     // Fill the footprint from the sources in input order. Each source contributes the
@@ -355,7 +360,7 @@ fn sample_average_multi(
     // source's units so sources of different resolution or CRS mix by coverage, not pixel count.
     let mut ref_area = None;
     for c in cursors {
-        let (acc, area) = accumulate_average(&samplers[c.source_idx], c, nodata, chunk_map);
+        let (acc, area) = accumulate_average(&samplers[c.source_idx], c, chunk_map);
         if acc.w <= 0.0 {
             continue;
         }
@@ -392,7 +397,6 @@ fn sample_average_multi(
 fn accumulate_average(
     sampler: &SourceSampler,
     c: &RowSampleCursor,
-    nodata: Option<NoDataSpec>,
     chunk_map: &ChunkMap,
 ) -> (AverageAccum, f64) {
     // The output pixel's footprint in source space is the parallelogram spanned by the
@@ -419,16 +423,18 @@ fn accumulate_average(
         (kx_min, kx_max),
         (ky_min, ky_max),
         chunk_map,
-        |RowSegment { x, y, stride, data }| {
+        |RowSegment { x, y, pixels }| {
             let wy = pixel_overlap(y_lo, y_hi, y);
             // Split off the edge columns if they are in this segment.
-            let last = ((kx_max - x) as usize).saturating_mul(stride);
-            let (data, last) = data.split_at(last.min(data.len()));
-            let first = if x == kx_min { stride } else { 0 };
-            let (first, interior) = data.split_at(first.min(data.len()));
-            acc.add_pixel(first, wx_first * wy, nodata);
-            acc.add(interior, stride, wy, nodata);
-            acc.add_pixel(last, wx_last * wy, nodata);
+            let (pixels, last) = pixels.split_at((kx_max - x) as usize);
+            let (first, interior) = pixels.split_at(usize::from(x == kx_min));
+            for (_, px) in first.valid_pixels() {
+                acc.add_pixel(px, wx_first * wy);
+            }
+            acc.add(interior, wy);
+            for (_, px) in last.valid_pixels() {
+                acc.add_pixel(px, wx_last * wy);
+            }
         },
     );
     (acc, area)
@@ -451,15 +457,12 @@ fn sample_nearest_opt(
     source_idx: usize,
     x: f64,
     y: f64,
-    nodata: Option<NoDataSpec>,
     chunk_map: &ChunkMap,
 ) -> Option<[u8; 4]> {
     let reader = &samplers[source_idx].reader;
     let xi = nearest_pixel(x, reader.width);
     let yi = nearest_pixel(y, reader.height);
-    samplers[source_idx]
-        .sample_pixel_opt(source_idx, xi, yi, chunk_map)
-        .filter(|&px| !nodata.is_some_and(|nd| nd.is_nodata(px)))
+    samplers[source_idx].sample_pixel_opt(source_idx, xi, yi, chunk_map)
 }
 
 fn sample_bilinear_opt(
@@ -467,7 +470,6 @@ fn sample_bilinear_opt(
     source_idx: usize,
     x: f64,
     y: f64,
-    nodata: Option<NoDataSpec>,
     chunk_map: &ChunkMap,
 ) -> Option<[u8; 4]> {
     let (x0, y0) = (floor(x), floor(y));
@@ -483,17 +485,8 @@ fn sample_bilinear_opt(
         chunk_map,
         |segment| {
             let wy = if segment.y == y0 { 1.0 - ty } else { ty };
-            // Not `chunks_exact()`, whose division is slow compared to visiting 1 or 2 pixels.
-            let mut data = segment.data;
-            for x in segment.x.. {
-                let Some((px, rest)) = data.split_at_checked(segment.stride) else {
-                    break;
-                };
-                data = rest;
-                let px = to_rgba(px);
-                if nodata.is_some_and(|nd| nd.is_nodata(px)) {
-                    continue;
-                }
+            for (i, px) in segment.pixels.valid_pixels() {
+                let x = segment.x + i as isize;
                 let w = if x == x0 { 1.0 - tx } else { tx } * wy;
                 wsum += w;
                 for c in 0..4 {
@@ -611,7 +604,7 @@ mod tests {
         ] {
             let (samplers, chunk_map) = test_source();
             let mut out = Vec::new();
-            render_tile_chunked(&samplers, &selected, resampling, None, &chunk_map, &mut out);
+            render_tile_chunked(&samplers, &selected, resampling, &chunk_map, &mut out);
             for (idx, px) in out.as_chunks::<4>().0.iter().enumerate() {
                 let (i, j) = (idx % TILE_SIZE, idx / TILE_SIZE);
                 // Without the unusable quarter, which ends at 255, the 5x4 px raster would
@@ -646,7 +639,7 @@ mod tests {
             ] {
                 let (samplers, chunk_map) = test_source();
                 let mut out = Vec::new();
-                render_tile_chunked(&samplers, &selected, resampling, None, &chunk_map, &mut out);
+                render_tile_chunked(&samplers, &selected, resampling, &chunk_map, &mut out);
                 for (idx, px) in out.as_chunks::<4>().0.iter().enumerate() {
                     let (i, j) = (idx % TILE_SIZE, idx / TILE_SIZE);
                     let expected = if (left..left + 5).contains(&i) && (top..top + 4).contains(&j) {
@@ -707,7 +700,7 @@ mod tests {
 
     /// One 5x4 RGBA source split into 2x2 chunks, with a distinct value per pixel and channel.
     fn test_source() -> (Vec<SourceSampler>, ChunkMap) {
-        source_from_pixels(4, test_pixel)
+        source_from_pixels(4, test_pixel, &[])
     }
 
     #[test]
@@ -728,26 +721,24 @@ mod tests {
     #[test]
     fn average_matches_a_sum_over_single_pixels() {
         // Any number of samples per pixel, including alpha and ignored ones
-        for stride in 1..=5 {
-            let (samplers, chunk_map) = source_from_pixels(stride, |x, y| {
+        for (stride, nodata) in (1..=5)
+            .flat_map(|stride| [&[][..], &[(2, 1), (3, 1), (0, 3)]].map(|nodata| (stride, nodata)))
+        {
+            let pixel = |x, y| {
                 [x * 50, y * 80, (x * 37 + y * 91) % 256, x * 30 + y * 40, 99].map(|v| v as u8)
-            });
-            let pixel = |x, y| samplers[0].sample_pixel_opt(0, x, y, &chunk_map);
-            let nodata = pixel(2, 1).map(|px| NoDataSpec::Rgb(px[0], px[1], px[2]));
-            for (nodata, step) in [None, nodata]
-                .into_iter()
-                .flat_map(|nodata| [0.4, 1.0, 1.7, 3.2, 20.0].map(|step| (nodata, step)))
-            {
+            };
+            let (samplers, chunk_map) = source_from_pixels(stride, pixel, nodata);
+            for step in [0.4, 1.0, 1.7, 3.2, 20.0] {
                 for (x, y) in [(0.0, 0.0), (1.5, 1.5), (2.2, 1.9), (-0.4, 3.3), (4.6, 0.7)] {
                     let half = f64::max(0.5 * step, 0.5);
                     let (mut sums, mut total) = ([0.0; 4], 0.0);
                     for (ky, kx) in (0..4).flat_map(|ky| (0..5).map(move |kx| (ky, kx))) {
-                        let px = pixel(kx, ky).unwrap();
-                        if nodata.is_some_and(|nd| nd.is_nodata(px)) {
+                        if nodata.contains(&(kx, ky)) {
                             continue;
                         }
-                        let w = pixel_overlap(x - half, x + half, kx)
-                            * pixel_overlap(y - half, y + half, ky);
+                        let px = to_rgba(&pixel(kx, ky)[..stride]);
+                        let w = pixel_overlap(x - half, x + half, kx as isize)
+                            * pixel_overlap(y - half, y + half, ky as isize);
                         let alpha = f64::from(px[3]) * w;
                         for ch in 0..3 {
                             sums[ch] += f64::from(px[ch]) * alpha;
@@ -757,7 +748,7 @@ mod tests {
                     }
 
                     let cursor = cursor_at(x, y, step);
-                    let got = sample_average_multi(&samplers, &[cursor], nodata, &chunk_map);
+                    let got = sample_average_multi(&samplers, &[cursor], &chunk_map);
                     let at = format!("stride {stride}, step {step}, {nodata:?} at ({x}, {y})");
                     if sums[3] <= 0.0 {
                         assert_eq!(got, [0; 4], "{at}");
@@ -771,6 +762,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn average_of_very_long_rows_skips_nodata() {
+        // More pixels than are summed at once, with nodata on both sides of the boundary
+        let len = (1 << 16) + 10;
+        let nodata = [0, (1 << 16) - 1, 1 << 16, len - 1];
+        let value = |i| if nodata.contains(&i) { 200 } else { 255 };
+        let data: Vec<u8> = (0..len).map(value).collect();
+        let nodata_mask: Vec<bool> = (0..len).map(|i| nodata.contains(&i)).collect();
+        let mut acc = AverageAccum::default();
+        let pixels = PixelRow {
+            stride: 1,
+            data: &data,
+            nodata_mask: &nodata_mask,
+        };
+        acc.add(pixels, 0.5);
+        let count = 0.5 * (len - nodata.len()) as f64;
+        assert_eq!((acc.w, acc.a), (count, count * 255.0));
+        assert_eq!(acc.rgb, [count * 255.0 * 255.0; 3]);
     }
 
     #[test]
@@ -817,9 +828,9 @@ mod tests {
                 for xi in -12..=54 {
                     let (x, y) = (xi as f64 * 0.1, yi as f64 * 0.1);
                     let c = cursor_at(x, y, step);
-                    let average = sample_average_multi(&samplers, &[c], None, &chunk_map);
-                    let bilinear = sample_bilinear_opt(&samplers, 0, x, y, None, &chunk_map)
-                        .unwrap_or([0, 0, 0, 0]);
+                    let average = sample_average_multi(&samplers, &[c], &chunk_map);
+                    let bilinear =
+                        sample_bilinear_opt(&samplers, 0, x, y, &chunk_map).unwrap_or([0, 0, 0, 0]);
                     for ch in 0..4 {
                         assert!(
                             average[ch].abs_diff(bilinear[ch]) <= 1,
@@ -837,19 +848,19 @@ mod tests {
         // A 2x2 px footprint centered on the corner shared by pixels (1..=2, 1..=2):
         // each of the four is fully covered, across a chunk boundary in both axes.
         let c = cursor_at(1.5, 1.5, 2.0);
-        let got = sample_average_multi(&samplers, &[c], None, &chunk_map);
+        let got = sample_average_multi(&samplers, &[c], &chunk_map);
         // R = 50 * x -> mean of 50, 100; G = 60 * y + 7 -> mean of 67, 127.
         assert_eq!((got[0], got[1], got[3]), (75, 97, 255));
 
         // Shifted by half a pixel: columns 1, 2, 3 weigh 0.5, 1, 0.5.
         let c = cursor_at(2.0, 1.5, 2.0);
-        let got = sample_average_multi(&samplers, &[c], None, &chunk_map);
+        let got = sample_average_multi(&samplers, &[c], &chunk_map);
         assert_eq!((got[0], got[1], got[3]), (100, 97, 255));
 
         // Nodata pixels are excluded and the rest renormalized: drop pixel (1, 1).
-        let nodata = NoDataSpec::Rgb(50, 67, 128);
+        let (samplers, chunk_map) = source_from_pixels(4, test_pixel, &[(1, 1)]);
         let c = cursor_at(1.5, 1.5, 2.0);
-        let got = sample_average_multi(&samplers, &[c], Some(nodata), &chunk_map);
+        let got = sample_average_multi(&samplers, &[c], &chunk_map);
         // R over (2,1), (1,2), (2,2) = (100 + 50 + 100) / 3.
         assert_eq!((got[0], got[3]), (83, 255));
     }

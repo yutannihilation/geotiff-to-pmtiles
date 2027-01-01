@@ -4,7 +4,10 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use rayon::prelude::*;
 use tiff::decoder::Decoder;
+
+use super::cache::ChunkKey;
 
 pub(super) type SourceDecoder = Decoder<BufReader<File>>;
 
@@ -49,6 +52,40 @@ impl DecoderPool {
         // After an error, the decoder is closed instead because its state is unknown.
         self.put_idle(source_idx, decoder);
         Ok(result)
+    }
+
+    /// Call `f` for each of the chunks with a decoder of its source, in parallel.
+    ///
+    /// `keys` must be sorted. The results are in the same order.
+    pub(super) fn map_chunks<T: Send>(
+        &self,
+        keys: &[ChunkKey],
+        f: impl Fn(&mut SourceDecoder, ChunkKey) -> Result<T, Box<dyn std::error::Error>> + Sync,
+    ) -> Result<Vec<T>, Box<dyn std::error::Error>> {
+        // Each run is read with one decoder, in the order of the file. There are more runs than
+        // threads to balance the load, but not one per chunk, because strips can be very small.
+        let max_run_len = keys.len().div_ceil(rayon::current_num_threads() * 8).max(1);
+        let runs: Vec<&[ChunkKey]> = keys
+            .chunk_by(|a, b| a.source_idx == b.source_idx)
+            .flat_map(|keys| keys.chunks(max_run_len))
+            .collect();
+
+        let map_run = |run: &[ChunkKey]| {
+            self.with_decoder(run[0].source_idx, |decoder| {
+                run.iter()
+                    .map(|&key| {
+                        f(decoder, key).map_err(|e| {
+                            format!("failed to read chunk {}: {e}", key.chunk_idx).into()
+                        })
+                    })
+                    .collect::<Result<Vec<T>, _>>()
+            })
+        };
+        let results = runs
+            .into_par_iter()
+            .map(|run| map_run(run).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(results.into_iter().flatten().collect())
     }
 
     fn take_idle(&self, source_idx: usize) -> Option<SourceDecoder> {
