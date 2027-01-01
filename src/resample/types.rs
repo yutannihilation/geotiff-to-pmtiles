@@ -182,17 +182,23 @@ pub(crate) fn webmerc_to_tile(x: f64, y: f64, z: u8) -> (u32, u32) {
 /// the interpolation error measured at cell midpoints drops below a threshold
 /// expressed in output pixels, so the accuracy is bounded regardless of zoom
 /// level, latitude, or source CRS.
+///
+/// A coarse tile can reach far outside the area where the source CRS is usable.
+/// Cells there have no source position and are rendered as transparent.
 #[derive(Debug, Clone)]
 pub(crate) struct TileMapping {
     cells: usize,
     /// `(cells + 1)²` control points, row-major: index `j * (cells + 1) + i`
-    /// holds the source position of UV `(i / cells, j / cells)`.
+    /// holds the source position of UV `(i / cells, j / cells)`, or NaN if it
+    /// can't be projected.
     grid: Vec<Pt>,
+    /// `cells²` flags, row-major: whether the cell has a source position.
+    usable: Vec<bool>,
 }
 
 impl TileMapping {
     /// Upper bound for `cells`; refinement stops here even if the error target
-    /// is not met (this only happens for very coarse tiles near the poles).
+    /// is not met (this only happens for very coarse tiles).
     pub(crate) const MAX_CELLS: usize = 64;
 
     /// Build a mapping by adaptive refinement.
@@ -203,10 +209,12 @@ impl TileMapping {
     ///   edge scale, which is conservative for anisotropic mappings.
     /// * `tile_size_px` is the output tile edge length in pixels.
     ///
-    /// Returns the coarsest power-of-two grid whose midpoint error is within
-    /// the threshold, or a `MAX_CELLS` grid if the threshold is never met.
-    /// Errors from `exact` are propagated; a degenerate (zero-area) corner
-    /// mapping is an error rather than being silently accepted.
+    /// Returns the coarsest power-of-two grid whose error is within the
+    /// threshold, or a `MAX_CELLS` grid if the threshold is never met.
+    ///
+    /// If `exact` fails at some points, the grid is refined to `MAX_CELLS` so
+    /// that only the cells touching those points are lost. It is an error if no
+    /// cell is left or if the whole tile collapses to a point.
     pub(crate) fn refine<E>(
         max_error_out_px: f64,
         tile_size_px: usize,
@@ -215,34 +223,40 @@ impl TileMapping {
     where
         E: FnMut(f64, f64) -> Result<Pt, Box<dyn std::error::Error>>,
     {
-        let ul = exact(0.0, 0.0)?;
-        let ur = exact(1.0, 0.0)?;
-        let ll = exact(0.0, 1.0)?;
-        let lr = exact(1.0, 1.0)?;
-
-        // Source pixels per output pixel, taken from the shortest tile edge so the
-        // threshold is never looser than the visible error in any direction.
-        let edge = |a: Pt, b: Pt| (b.x - a.x).hypot(b.y - a.y);
-        let scale = edge(ul, ur)
-            .min(edge(ll, lr))
-            .min(edge(ul, ll))
-            .min(edge(ur, lr))
-            / tile_size_px as f64;
-        if !scale.is_finite() || scale <= 0.0 {
-            return Err("degenerate tile mapping: tile collapses in source raster space".into());
-        }
-        let threshold_src_px = max_error_out_px * scale;
-
-        let mut mapping = TileMapping {
-            cells: 1,
-            grid: vec![ul, ur, ll, lr],
+        let mut first_failure = None;
+        let mut exact = |u, v| {
+            exact(u, v).unwrap_or_else(|e| {
+                first_failure.get_or_insert(e);
+                Pt {
+                    x: f64::NAN,
+                    y: f64::NAN,
+                }
+            })
         };
+        let distance = |a: Pt, b: Pt| (b.x - a.x).hypot(b.y - a.y);
+
+        let mut mapping = Self::new(
+            1,
+            vec![
+                exact(0.0, 0.0),
+                exact(1.0, 0.0),
+                exact(0.0, 1.0),
+                exact(1.0, 1.0),
+            ],
+        );
+        // In source pixels, set in the first pass
+        let mut threshold = 0.0;
 
         while mapping.cells < Self::MAX_CELLS {
             let fine = mapping.cells * 2;
             let stride = fine + 1;
             let mut fine_grid = vec![Pt { x: 0.0, y: 0.0 }; stride * stride];
+            // Infinite if any point failed, so that the refinement goes on.
             let mut max_err = 0.0_f64;
+            let mut update_max_err = |p: Pt, u: f64, v: f64| {
+                let err = distance(p, mapping.eval(u, v));
+                max_err = max_err.max(if err.is_nan() { f64::INFINITY } else { err });
+            };
             for j in 0..=fine {
                 for i in 0..=fine {
                     let idx = j * stride + i;
@@ -252,28 +266,113 @@ impl TileMapping {
                     }
                     let u = i as f64 / fine as f64;
                     let v = j as f64 / fine as f64;
-                    let p = exact(u, v)?;
-                    let q = mapping.eval(u, v);
-                    max_err = max_err.max((p.x - q.x).hypot(p.y - q.y));
+                    let p = exact(u, v);
+                    update_max_err(p, u, v);
                     fine_grid[idx] = p;
                 }
             }
-            if max_err <= threshold_src_px {
+            if mapping.cells == 1 {
+                // If the mapping is symmetric about the tile center (e.g. the equator at
+                // z0), the error is zero at every midpoint. Check other points as well.
+                for (u, v) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+                    update_max_err(exact(u, v), u, v);
+                }
+
+                // Source pixels per output pixel, taken from the shortest tile edge so the
+                // threshold is never looser than the visible error in any direction.
+                // Edges are measured via their midpoints, because the ends can be the
+                // same place (180°W and 180°E at z0).
+                let p = |i: usize, j: usize| fine_grid[j * stride + i];
+                let edge = |a, mid, b| distance(a, mid) + distance(mid, b);
+                let shortest = [
+                    edge(p(0, 0), p(1, 0), p(2, 0)),
+                    edge(p(0, 2), p(1, 2), p(2, 2)),
+                    edge(p(0, 0), p(0, 1), p(0, 2)),
+                    edge(p(2, 0), p(2, 1), p(2, 2)),
+                ]
+                .into_iter()
+                // Not true for NaN, i.e. edges with a failed point
+                .filter(|length| *length > 0.0)
+                .reduce(f64::min);
+                if shortest.is_none() && max_err.is_finite() {
+                    return Err(
+                        "degenerate tile mapping: tile collapses in source raster space".into(),
+                    );
+                }
+                let scale = shortest.unwrap_or(0.0) / tile_size_px as f64;
+                threshold = max_error_out_px * scale;
+            }
+            if max_err <= threshold {
                 break;
             }
-            mapping = TileMapping {
-                cells: fine,
-                grid: fine_grid,
-            };
-            if mapping.cells == Self::MAX_CELLS {
+            mapping = Self::new(fine, fine_grid);
+            // The error can't be measured if some points failed.
+            if mapping.cells == Self::MAX_CELLS && max_err.is_finite() {
                 eprintln!(
-                    "warning: reprojection grid reached {} cells with error {max_err:.3} source px (target {threshold_src_px:.3}); using it anyway",
+                    "warning: reprojection grid reached {} cells with error {max_err:.3} source px (target {threshold:.3}); using it anyway",
                     Self::MAX_CELLS
                 );
             }
         }
 
-        Ok(mapping)
+        if mapping.has_usable_cell() {
+            Ok(mapping)
+        } else {
+            Err(first_failure.unwrap_or_else(|| "tile has no source position".into()))
+        }
+    }
+
+    fn new(cells: usize, grid: Vec<Pt>) -> Self {
+        let mut mapping = Self {
+            cells,
+            grid,
+            usable: vec![true; cells * cells],
+        };
+        // The center is finite only if all corners are.
+        mapping.retain_cells(|_, _, p| p.x.is_finite() && p.y.is_finite());
+        mapping
+    }
+
+    /// Drop the cells for which `is_usable(u, v, position)` is false, where `(u, v)`
+    /// is the center of the cell and `position` its interpolated source position.
+    pub(crate) fn retain_cells(&mut self, mut is_usable: impl FnMut(f64, f64, Pt) -> bool) {
+        for j in 0..self.cells {
+            for i in 0..self.cells {
+                if self.is_usable(i, j) {
+                    let u = (i as f64 + 0.5) / self.cells as f64;
+                    let v = (j as f64 + 0.5) / self.cells as f64;
+                    self.usable[j * self.cells + i] = is_usable(u, v, self.eval(u, v));
+                }
+            }
+        }
+    }
+
+    /// Whether the cell in column `i` and row `j` has a source position.
+    pub(crate) fn is_usable(&self, i: usize, j: usize) -> bool {
+        self.usable[j * self.cells + i]
+    }
+
+    pub(crate) fn has_usable_cell(&self) -> bool {
+        self.usable.contains(&true)
+    }
+
+    /// Control points of the cell in column `i` and row `j`: upper-left,
+    /// upper-right, lower-left, and lower-right.
+    pub(crate) fn corners(&self, i: usize, j: usize) -> [Pt; 4] {
+        [
+            self.point(i, j),
+            self.point(i + 1, j),
+            self.point(i, j + 1),
+            self.point(i + 1, j + 1),
+        ]
+    }
+
+    /// [`Self::corners`] of all usable cells.
+    pub(crate) fn usable_cells(&self) -> impl Iterator<Item = [Pt; 4]> + '_ {
+        let n = self.cells;
+        (0..n * n)
+            .filter(|idx| self.usable[*idx])
+            .map(move |idx| self.corners(idx % n, idx / n))
     }
 
     pub(crate) fn cells(&self) -> usize {
@@ -309,10 +408,10 @@ impl TileMapping {
         lerp(left, right, lu)
     }
 
-    /// Axis-aligned bounding box `(min_x, min_y, max_x, max_y)` of all control
-    /// points in source pixel space.
+    /// Axis-aligned bounding box `(min_x, min_y, max_x, max_y)` of all usable
+    /// cells in source pixel space.
     pub(crate) fn bbox(&self) -> (f64, f64, f64, f64) {
-        self.grid.iter().fold(
+        self.usable_cells().flatten().fold(
             (
                 f64::INFINITY,
                 f64::INFINITY,
@@ -525,21 +624,70 @@ mod tests {
     }
 
     #[test]
-    fn tile_mapping_rejects_degenerate_and_propagates_errors() {
+    fn tile_mapping_rejects_tiles_without_source_position() {
         let collapsed = TileMapping::refine(0.125, 512, |_, _| Ok(Pt { x: 1.0, y: 1.0 }));
-        assert!(collapsed.is_err());
+        assert!(collapsed.unwrap_err().to_string().contains("degenerate"));
 
-        let failing = TileMapping::refine(0.125, 512, |u, v| {
-            if u == 0.5 && v == 0.5 {
+        let failing = TileMapping::refine(0.125, 512, |_, _| Err("out of domain".into()));
+        assert_eq!(failing.unwrap_err().to_string(), "out of domain");
+    }
+
+    #[test]
+    fn tile_mapping_loses_only_cells_next_to_failed_points() {
+        let exact = |u: f64, v: f64| Pt {
+            x: 512.0 * u,
+            y: 512.0 * v,
+        };
+        // Fails at a corner of the tile, and at a point that is found only by refinement
+        let m = TileMapping::refine(0.125, 512, |u, v| {
+            if (u, v) == (0.0, 0.0) || (u, v) == (0.5, 0.25) {
                 Err("out of projection domain".into())
             } else {
-                Ok(Pt {
-                    x: 512.0 * u,
-                    y: 512.0 * v,
-                })
+                Ok(exact(u, v))
             }
-        });
-        assert!(failing.is_err());
+        })
+        .unwrap();
+        let n = TileMapping::MAX_CELLS;
+        assert_eq!(m.cells(), n);
+        let unusable: Vec<_> = (0..n * n)
+            .map(|idx| (idx % n, idx / n))
+            .filter(|&(i, j)| !m.is_usable(i, j))
+            .collect();
+        assert_eq!(unusable, [(0, 0), (31, 15), (32, 15), (31, 16), (32, 16)]);
+        assert_eq!(m.usable_cells().count(), n * n - 5);
+        assert_eq!(m.bbox(), (0.0, 0.0, 512.0, 512.0));
+        let p = m.eval(0.3, 0.7);
+        assert_close(p.x, 512.0 * 0.3);
+        assert_close(p.y, 512.0 * 0.7);
+    }
+
+    #[test]
+    fn tile_mapping_refines_when_error_is_zero_at_first_midpoints() {
+        // Symmetric about the center like Web Mercator -> latitude at z0
+        let exact = |u: f64, v: f64| Pt {
+            x: 512.0 * u,
+            y: 512.0 * v + 40.0 * (std::f64::consts::TAU * v).sin(),
+        };
+        let m = TileMapping::refine(0.125, 512, |u, v| Ok(exact(u, v))).unwrap();
+        assert!(dense_max_error(&m, exact) <= 0.125);
+    }
+
+    #[test]
+    fn tile_mapping_accepts_edges_that_end_where_they_start() {
+        // Polar projection at z0: the upper and lower edges are full circles
+        let exact = |u: f64, v: f64| {
+            let (sin, cos) = (std::f64::consts::TAU * u).sin_cos();
+            let r = 100.0 + 1000.0 * v;
+            Pt {
+                x: r * sin,
+                y: r * cos,
+            }
+        };
+        let m = TileMapping::refine(1.0, 512, |u, v| Ok(exact(u, v))).unwrap();
+        assert!(m.cells() > 1);
+        assert_eq!(m.usable_cells().count(), m.cells() * m.cells());
+        // Sagitta of a 1/64 arc of the larger circle
+        assert!(dense_max_error(&m, exact) < 1.4);
     }
 
     #[test]
