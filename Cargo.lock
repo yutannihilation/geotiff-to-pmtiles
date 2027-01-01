@@ -339,8 +339,9 @@ checksum = "48c757948c5ede0e46177b7add2e67155f70e33c07fea8284df6576da70b3719"
 
 [[package]]
 name = "epsg-utils"
-version = "0.0.4"
-source = "git+https://github.com/yutannihilation/epsg-utils-rs?rev=cfd571b655dae5a06b4225a98820904cd22b5b01#cfd571b655dae5a06b4225a98820904cd22b5b01"
+version = "0.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23430c68762aeeab1730f4145c37c2ffc10a03bf85d55ef970468982594bdeae"
 dependencies = [
  "flate2",
  "serde_json",
