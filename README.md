@@ -25,20 +25,32 @@ Arguments:
   <INPUT>...  Input GeoTIFF path(s) and/or glob pattern(s) (e.g. data/*.tif data/a.tif)
 
 Options:
-  -o, --output <OUTPUT>          Output PMTiles path [default: out.pmtiles]
-      --src-crs <SRC_CRS>        Source CRS as an EPSG code (e.g. "EPSG:4326") or a PROJ string. Overrides the CRS of the input files
-      --nodata <NODATA>          NoData value in the input files, e.g. "0", "-9999" or "255,255,255". If omitted, it is the GDAL_NODATA tag of each file
-      --range <MIN,MAX>          Values to map to 0 and 255 in the tiles, e.g. "0,4000". If omitted, it is the minimum and maximum of all input files. Ignored for 8-bit files, which are not scaled
-      --min-zoom <MIN_ZOOM>      Minimum zoom level. If omitted, it is auto-determined
-      --max-zoom <MAX_ZOOM>      Maximum zoom level. If omitted, defaults to min_zoom + 3
-      --resampling <RESAMPLING>  Resampling method [default: average] [possible values: nearest, bilinear, average]
-      --tile-format <TILE_FORMAT>  Tile image format [default: avif] [possible values: avif, png, webp-lossless, webp-lossy]
-      --cache-mb <CACHE_MB>      Global chunk cache size in MiB for TIFF partial reads [default: 128]
-      --quality <AVIF_QUALITY>   AVIF quality in the range 1..=100 (higher is better quality, larger files) [default: 55]
-      --speed <AVIF_SPEED>       AVIF speed in the range 1..=10 (lower is slower but better compression) [default: 4]
-      --png-compression <PNG_COMPRESSION>  PNG compression preset [default: default] [possible values: fast, default, best]
-      --webp-quality <WEBP_QUALITY>  WebP quality for lossy mode (1..=100) [default: 75]
-  -h, --help                     Print help
+  -o, --output <OUTPUT>
+          Output PMTiles path [default: out.pmtiles]
+      --src-crs <SRC_CRS>
+          Source CRS as an EPSG code (e.g. "EPSG:4326") or a PROJ string. Overrides the CRS of the input files
+      --nodata <NODATA>
+          NoData value in the input files, e.g. "0", "-9999" or "255,255,255". If omitted, it is the GDAL_NODATA tag of each file
+      --range <MIN,MAX>
+          Values to map to 0 and 255 in the tiles, e.g. "0,4000". If omitted, it is the minimum and maximum of all input files. Ignored for 8-bit files, which are not scaled
+      --min-zoom <MIN_ZOOM>
+          Minimum zoom level. If omitted, it is auto-determined
+      --max-zoom <MAX_ZOOM>
+          Maximum zoom level. If omitted, defaults to min_zoom + 3
+      --resampling <RESAMPLING>
+          Resampling method [default: average] [possible values: nearest, bilinear, average]
+      --tile-format <TILE_FORMAT>
+          Tile image format [default: avif] [possible values: avif, png, webp-lossless, webp-lossy]
+      --quality <AVIF_QUALITY>
+          AVIF quality in the range 1..=100 (higher is better quality, larger files). Ignored for other formats [default: 55]
+      --speed <AVIF_SPEED>
+          AVIF speed in the range 1..=10 (lower is slower but better compression). Ignored for other formats [default: 4]
+      --png-compression <PNG_COMPRESSION>
+          PNG compression preset. Ignored for other formats [default: balanced] [possible values: fast, balanced, high]
+      --webp-quality <WEBP_QUALITY>
+          WebP quality for lossy mode in the range 1..=100 (higher is better quality, larger files). Ignored for other formats [default: 75]
+  -h, --help
+          Print help
 ```
 
 ### Examples
@@ -100,6 +112,7 @@ A band that is tagged as alpha (`ExtraSamples`) is scaled separately: the maximu
   - Otherwise, reproject the file first, e.g. with `gdal raster reproject -d EPSG:3857` (with PROJ 9.8 or later, or with an older one if the file was made with it).
 - Miller Cylindrical on an ellipsoid (`+proj=mill` in a PROJ string) is not supported either. Use `--src-crs "+proj=mill +R_A +datum=WGS84"` for ESRI:54003.
 - `--nodata` supports values like `0`, `-9999`, `nan` or `255,255,255` and maps nodata output to alpha `0`. It is compared with the original values in the input files, before they are scaled to 8 bits. It applies to all files. If omitted, each file is compared with its own `GDAL_NODATA` tag, and files without the tag have no nodata. NaN is always nodata. Since JPEG is lossy, pixels near the nodata area of JPEG-compressed files may not match the value exactly, which can leave specks along the edges.
+- Low zoom levels need the whole input, decoded, in memory at once. This includes the default minimum zoom level, at which the input fits in a few tiles. If the input is larger than the memory, specify `--min-zoom` about 3 levels below the native resolution of the input, together with `--max-zoom`.
 - Resampling methods:
   - `nearest`: chooses nearest valid sample.
   - `bilinear`: weighted interpolation that ignores invalid/nodata neighbors.

@@ -11,7 +11,7 @@ This document describes the current conversion/resampling strategy used by `geot
 5. Unless all inputs are 8-bit, find the range of their values (see below).
 6. For each tile, build a piecewise-bilinear tile → source raster mapping (see below).
 7. Render a `512x512` RGBA image.
-8. Encode to AVIF or PNG (selected via `--tile-format`) and write into PMTiles.
+8. Encode to AVIF, PNG, or WebP (selected via `--tile-format`) and write into PMTiles.
 
 ## Georeferencing Priority
 

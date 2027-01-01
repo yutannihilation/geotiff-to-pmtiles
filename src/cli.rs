@@ -5,7 +5,7 @@ use crate::convert::ValueRange;
 
 #[derive(Debug, Parser)]
 #[command(name = "geotiff-to-pmtiles")]
-#[command(about = "Convert GeoTIFF to PMTiles with AVIF/PNG image tiles")]
+#[command(about = "Convert GeoTIFF to PMTiles with AVIF, PNG, or WebP image tiles")]
 pub struct Cli {
     /// Input GeoTIFF path(s) and/or glob pattern(s) (e.g. data/*.tif data/a.tif).
     #[arg(required = true, num_args = 1..)]
@@ -34,14 +34,14 @@ pub struct Cli {
     /// Tile image format.
     #[arg(long = "tile-format", value_enum, default_value_t = TileFormat::Avif)]
     pub tile_format: TileFormat,
-    /// AVIF quality in the range 1..=100 (higher is better quality, larger files). Ignored for PNG.
+    /// AVIF quality in the range 1..=100 (higher is better quality, larger files). Ignored for other formats.
     #[arg(
         long = "quality",
         default_value_t = crate::resample::DEFAULT_AVIF_QUALITY,
         value_parser = value_parser!(u8).range(1..=100)
     )]
     pub avif_quality: u8,
-    /// AVIF speed in the range 1..=10 (lower is slower but better compression). Ignored for PNG.
+    /// AVIF speed in the range 1..=10 (lower is slower but better compression). Ignored for other formats.
     #[arg(
         long = "speed",
         default_value_t = crate::resample::DEFAULT_AVIF_SPEED,
