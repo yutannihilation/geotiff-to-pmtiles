@@ -365,7 +365,7 @@ fn has_datum_shift(proj_string: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resample::ORIGIN_SHIFT as EDGE;
+    use crate::resample::types::ORIGIN_SHIFT as EDGE;
 
     /// Expected values are from PROJ 9.8.1.
     #[test]

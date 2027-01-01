@@ -617,7 +617,12 @@ mod tests {
         let mapping = TileMapping::refine(0.125, TILE_SIZE, |u, v| Ok(exact(u, v))).unwrap();
         assert!(mapping.cells() > 1);
         let (margin_x, margin_y) = source_margin(Resampling::Average, &mapping);
-        let (min_x, min_y, max_x, max_y) = mapping.bbox();
+        let crate::resample::Bounds {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        } = mapping.bbox();
         let selected = vec![(0usize, mapping)];
         let denom = pixel_step_denom();
 
