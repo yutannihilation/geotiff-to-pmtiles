@@ -128,9 +128,9 @@ impl Crs {
         // proj4rs uses a sphere of the semi-major axis for these, but PROJ does not
         let workaround = match proj.projname() {
             // PROJ older than 9.8 used the same sphere, and a file does not say which
-            // version made it
+            // version made it. +nadgrids=@null discards the datum shift, if any.
             "eqc" => Some(format!(
-                "If the file was made with PROJ older than 9.8 (e.g. by GDAL), use --src-crs \"{} +R={} +nadgrids=@null\". Otherwise, reproject it to another CRS first, e.g. with `gdal raster reproject -d EPSG:3857` (requires PROJ 9.8 or later)",
+                "If the datum is equivalent to WGS 84 and the file was made with PROJ older than 9.8 (e.g. by GDAL), use --src-crs \"{} +R={} +nadgrids=@null\". Otherwise, reproject it to another CRS first, e.g. with `gdal raster reproject -d EPSG:3857` (requires PROJ 9.8 or later, unless the file was made with an older one)",
                 proj_string.trim_end_matches(" +type=crs"),
                 proj.ellipse_parameters().0,
             )),
@@ -690,6 +690,9 @@ mod tests {
                 "{suggested}: got ({x}, {y})"
             );
         }
+        // The suggested CRS has no datum shift
+        let e = parse_error("+proj=eqc +ellps=bessel +towgs84=-146.414,507.337,680.507");
+        assert!(e.contains("If the datum is equivalent to WGS 84"), "{e}");
     }
 
     #[test]
