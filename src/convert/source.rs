@@ -45,6 +45,15 @@ impl ChunkLayout {
             chunk_count,
         })
     }
+
+    /// Number of pixels in a chunk, without the padding beyond the edges of the image.
+    pub(crate) fn chunk_pixels(&self, chunk_idx: u32) -> u64 {
+        let x = chunk_idx % self.chunks_across * self.chunk_width;
+        let y = chunk_idx / self.chunks_across * self.chunk_height;
+        let width = self.chunk_width.min(self.image_width - x);
+        let height = self.chunk_height.min(self.image_height - y);
+        u64::from(width) * u64::from(height)
+    }
 }
 
 /// What is needed to read an input file with a decoder of the `DecoderPool`.

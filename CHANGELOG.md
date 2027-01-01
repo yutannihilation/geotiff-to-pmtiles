@@ -27,6 +27,7 @@
 
 - TIFF chunks are now decoded in parallel, which makes the conversion of compressed files faster. Chunks that are needed again shortly after are no longer decoded again. ([#69](https://github.com/yutannihilation/geotiff-to-pmtiles/issues/69))
 - All resampling methods are faster. In particular, `average` and `bilinear` take about half the time to render tiles. ([#70](https://github.com/yutannihilation/geotiff-to-pmtiles/issues/70))
+- Less memory is used when there are many zoom levels. Encoded tiles are now written every 256 tiles instead of piling up until all lower zoom levels are finished, and the number of source pixels that are decoded at once is limited. ([#71](https://github.com/yutannihilation/geotiff-to-pmtiles/issues/71))
 
 ### Bug fixes
 
