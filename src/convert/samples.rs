@@ -6,17 +6,16 @@
 //!
 //! Nodata is matched before scaling, because different values can have the same 8-bit value.
 
-use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{Read, Seek};
 use std::str::FromStr;
 
 use half::f16;
-use rayon::prelude::*;
 use tiff::decoder::{Decoder, DecodingResult, DecodingSampleType};
 use tiff::tags::{ExtraSamples, PhotometricInterpretation, Tag};
 use tiff::{ColorType, TiffResult};
 
-use super::cache::ChunkData;
+use super::cache::{ChunkData, ChunkKey};
+use super::decoders::DecoderPool;
 use super::source::{SourceFile, check_ycbcr_support, ycbcr_to_rgb};
 use crate::resample::{NoDataSpec, NoDataValue, parse_nodata};
 
@@ -312,17 +311,18 @@ impl SampleFormat {
         Ok(format)
     }
 
-    /// Read a chunk with its original samples.
+    /// Read a chunk with its original samples. Return its size in pixels, too.
     pub(super) fn read_chunk<R: Read + Seek>(
         &self,
         decoder: &mut Decoder<R>,
         chunk_idx: u32,
-    ) -> TiffResult<DecodingResult> {
+    ) -> TiffResult<(DecodingResult, (usize, usize))> {
         let mut chunk = decoder.read_chunk(chunk_idx)?;
         if self.is_inverted {
             with_samples!(&mut chunk, samples => samples.iter_mut().for_each(|v| *v = v.invert()));
         }
-        Ok(chunk)
+        let (width, height) = decoder.chunk_data_dimensions(chunk_idx);
+        Ok((chunk, (width as usize, height as usize)))
     }
 
     /// The nodata value in the samples of [`Self::read_chunk()`].
@@ -477,40 +477,6 @@ fn value_range_of_pixels<T: Sample>(pixels: Pixels<T>, nodata: Option<[T; 3]>) -
         })
 }
 
-/// Find the range of the values in all `sources`. This decodes all of their chunks.
-fn scan_value_range(
-    sources: &[&SourceFile],
-    nodata: Option<NoDataSpec>,
-) -> Result<ValueRange, String> {
-    sources
-        .par_iter()
-        .flat_map(|source| {
-            // A decoder can be used only by one thread, so each thread opens the file.
-            let open = || Decoder::new(BufReader::new(File::open(&source.path)?));
-            let read = |decoder: &mut TiffResult<Decoder<_>>, chunk_idx| match decoder {
-                Ok(decoder) => source
-                    .format
-                    .read_chunk(decoder, chunk_idx)
-                    .map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
-            };
-            (0..source.layout.chunk_count).into_par_iter().map_init(
-                open,
-                move |decoder, chunk_idx| {
-                    let chunk = read(decoder, chunk_idx)
-                        .map_err(|e| format!("{}: {e}", source.path.display()))?;
-                    let size = source.layout.chunk_data_dimensions(chunk_idx);
-                    let format = &source.format;
-                    Ok(with_samples!(chunk, samples => value_range_of_pixels(
-                        Pixels::new(&samples, size, format.alpha),
-                        format.nodata(nodata),
-                    )))
-                },
-            )
-        })
-        .try_reduce(|| ValueRange::EMPTY, |a, b| Ok(a.union(b)))
-}
-
 /// Choose the nodata value: `cli_nodata` if provided, otherwise the one of the GDAL_NODATA tags
 /// (only when all sources agree on a single value).
 ///
@@ -566,11 +532,13 @@ pub(super) fn resolve_nodata(
 pub(super) fn resolve_range(
     cli_range: Option<ValueRange>,
     sources: &[SourceFile],
+    decoders: &DecoderPool,
     nodata: Option<NoDataSpec>,
 ) -> Result<ValueRange, Box<dyn std::error::Error>> {
-    let scaled: Vec<&SourceFile> = sources
+    let scaled: Vec<(usize, &SourceFile)> = sources
         .iter()
-        .filter(|source| source.format.sample_type != DecodingSampleType::U8)
+        .enumerate()
+        .filter(|(_, source)| source.format.sample_type != DecodingSampleType::U8)
         .collect();
     if let Some(range) = cli_range {
         if scaled.len() < sources.len() {
@@ -586,7 +554,26 @@ pub(super) fn resolve_range(
         "Scanning {} file(s) for the range of values... (specify --range to skip this)",
         scaled.len()
     );
-    let range = scan_value_range(&scaled, nodata)?;
+    let keys: Vec<ChunkKey> = scaled
+        .into_iter()
+        .flat_map(|(source_idx, source)| {
+            (0..source.layout.chunk_count).map(move |chunk_idx| ChunkKey {
+                source_idx,
+                chunk_idx,
+            })
+        })
+        .collect();
+    let range = decoders
+        .map_chunks(&keys, |decoder, key| {
+            let format = &sources[key.source_idx].format;
+            let (chunk, size) = format.read_chunk(decoder, key.chunk_idx)?;
+            Ok(with_samples!(chunk, samples => value_range_of_pixels(
+                Pixels::new(&samples, size, format.alpha),
+                format.nodata(nodata),
+            )))
+        })?
+        .into_iter()
+        .fold(ValueRange::EMPTY, ValueRange::union);
     if range == ValueRange::EMPTY {
         println!("No valid value found");
     } else {
