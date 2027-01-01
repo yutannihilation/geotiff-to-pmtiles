@@ -125,8 +125,31 @@ impl Crs {
             Proj::from_proj_string(s).map_err(|e| format!("CRS `{name}` is not supported: {e}"))
         };
         let mut proj = parse(proj_string)?;
+        // proj4rs uses a sphere of the semi-major axis for these, but PROJ does not
+        let workaround = match proj.projname() {
+            // PROJ older than 9.8 used the same sphere, and a file does not say which
+            // version made it
+            "eqc" => Some(format!(
+                "If the file was made with PROJ older than 9.8 (e.g. by GDAL), use --src-crs \"{} +R={} +nadgrids=@null\". Otherwise, reproject it to another CRS first, e.g. with `gdal raster reproject -d EPSG:3857` (requires PROJ 9.8 or later)",
+                proj_string.trim_end_matches(" +type=crs"),
+                proj.ellipse_parameters().0,
+            )),
+            "mill" => {
+                Some("If the datum is equivalent to WGS 84, add `+R_A +nadgrids=@null`".to_string())
+            }
+            _ => None,
+        };
+        if let Some(workaround) = workaround
+            && !is_on_sphere(proj_string)?
+        {
+            return Err(format!(
+                "CRS `{name}` is not supported: +proj={} can be converted only on a sphere, not on an ellipsoid. {workaround}",
+                proj.projname()
+            )
+            .into());
+        }
         // The edges of these projections are ±180°. Do not wrap coordinates beyond them.
-        if matches!(proj.projname(), "merc" | "webmerc" | "eqc" | "cea")
+        if matches!(proj.projname(), "merc" | "webmerc" | "eqc" | "cea" | "mill")
             && proj.longitude_of_origin() == 0.0
             && proj.from_greenwich() == 0.0
         {
@@ -319,6 +342,17 @@ fn datum_name(datum: &Datum) -> &str {
     }
 }
 
+/// Whether the ellipsoid of a PROJ string is a sphere.
+///
+/// This cannot be asked of the `Proj` itself, because proj4rs replaces the ellipsoid
+/// with a sphere for the projections that it implements only on a sphere.
+fn is_on_sphere(proj_string: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    // The first one wins if a parameter is repeated
+    let longlat = Proj::from_proj_string(&format!("+proj=longlat {proj_string}"))?;
+    let (major, minor) = longlat.ellipse_parameters();
+    Ok(major == minor)
+}
+
 /// Whether a PROJ string says how its datum relates to WGS 84.
 fn has_datum_shift(proj_string: &str) -> bool {
     proj_string.split_whitespace().any(|param| {
@@ -413,6 +447,30 @@ mod tests {
                 260098.620600,
                 6249506.386146,
             ),
+            // Equidistant Cylindrical on a sphere
+            (
+                "+proj=eqc +R=6378137 +nadgrids=@null",
+                1000000.0,
+                6679000.0,
+                1000000.0,
+                8399399.002422,
+            ),
+            // Miller Cylindrical on the authalic sphere (ESRI:54003)
+            (
+                "+proj=mill +R_A +datum=WGS84",
+                1000000.0,
+                6079000.0,
+                1001119.103890,
+                6450298.652156,
+            ),
+            // The workaround in the error message has to work with +towgs84, too
+            (
+                "+proj=mill +ellps=WGS84 +towgs84=0,0,0 +R_A +nadgrids=@null",
+                1000000.0,
+                6079000.0,
+                1001119.103890,
+                6450298.652156,
+            ),
             // Datum shift given by the user (Tokyo)
             (
                 "+proj=longlat +ellps=bessel +towgs84=-146.414,507.337,680.507",
@@ -496,8 +554,17 @@ mod tests {
                 None,
             ),
             ("EPSG:3395", EDGE, None),
-            ("EPSG:4087", EDGE, Some(EDGE / 2.0 + 50_000.0)),
+            (
+                "+proj=eqc +R=6378137 +nadgrids=@null",
+                EDGE,
+                Some(EDGE / 2.0 + 50_000.0),
+            ),
             ("EPSG:6933", 17_367_530.445, None),
+            (
+                "+proj=mill +R_A +datum=WGS84",
+                20_015_109.356,
+                Some(14_691_480.8 + 50_000.0),
+            ),
         ] {
             let crs = Crs::parse(def).unwrap();
             for sign in [1.0, -1.0] {
@@ -588,6 +655,40 @@ mod tests {
         // Unknown code, vertical CRS, geocentric CRS, coordinates in grads
         for def in ["EPSG:1", "EPSG:5773", "EPSG:4978", "EPSG:4807"] {
             parse_error(def);
+        }
+    }
+
+    #[test]
+    fn rejects_sphere_only_projections_on_ellipsoid() {
+        for def in [
+            "EPSG:4087",
+            // The ellipsoid defaults to WGS 84
+            "+proj=eqc +nadgrids=@null",
+            "+proj=mill +datum=WGS84",
+        ] {
+            let e = parse_error(def);
+            assert!(e.contains("only on a sphere"), "{def}: {e}");
+        }
+    }
+
+    /// Expected values are from PROJ 9.5.1, which used a sphere.
+    #[test]
+    fn equidistant_cylindrical_error_suggests_crs_for_old_proj() {
+        for (def, merc_x) in [
+            ("EPSG:4087", 1000000.0),
+            (
+                "+proj=eqc +lat_ts=30 +lon_0=10 +datum=WGS84",
+                2267895.446312,
+            ),
+        ] {
+            let e = parse_error(def);
+            let suggested = e.split('"').nth(1).unwrap();
+            let crs = Crs::parse(suggested).unwrap();
+            let (x, y) = crs.to_web_mercator(1000000.0, 6079000.0).unwrap();
+            assert!(
+                (x - merc_x).hypot(y - 7286268.256133) < 1e-3,
+                "{suggested}: got ({x}, {y})"
+            );
         }
     }
 

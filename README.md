@@ -80,6 +80,10 @@ All tiles are 512×512 pixels. When using the tiles in a map viewer, set `tileSi
   - For some national datums (e.g. Tokyo Datum, OSGB36, CH1903+, Amersfoort), a built-in approximate shift is used and a note with its accuracy is printed. See `src/resample/datum_shifts.rs` for the list.
   - Any other datum (e.g. NAD27, ED50) is an error because the shift is unknown. Specify it with a PROJ string, e.g. `--src-crs "+proj=utm +zone=13 +ellps=clrk66 +units=m +towgs84=-8,160,176"`. This also replaces a built-in shift.
 - Custom projections (without an EPSG code) in a GeoTIFF are not read. Specify them with `--src-crs`; `gdalsrsinfo -o proj4 <file>` shows the PROJ string.
+- Equidistant Cylindrical on an ellipsoid (EPSG:4087, or `+proj=eqc` in a PROJ string) is not supported. PROJ 9.8 changed how it is calculated, so the workaround depends on which version made the file.
+  - If it was made with PROJ older than 9.8 (e.g. by GDAL), use `--src-crs "+proj=eqc +R=6378137 +nadgrids=@null"` for EPSG:4087. For a PROJ string, add `+R=6378137 +nadgrids=@null` to it.
+  - Otherwise, reproject the file first, e.g. with `gdal raster reproject -d EPSG:3857` (requires PROJ 9.8 or later).
+- Miller Cylindrical on an ellipsoid (`+proj=mill` in a PROJ string) is not supported either. Use `--src-crs "+proj=mill +R_A +datum=WGS84"` for ESRI:54003.
 - `--nodata` supports values like `0` or `255,255,255` and maps nodata output to alpha `0`. Since JPEG is lossy, pixels near the nodata area of JPEG-compressed files may not match the value exactly, which can leave specks along the edges.
 - Resampling methods:
   - `nearest`: chooses nearest valid sample.
