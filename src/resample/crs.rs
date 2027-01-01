@@ -137,12 +137,13 @@ impl Crs {
             Proj::from_proj_string(s).map_err(|e| format!("CRS `{name}` is not supported: {e}"))
         };
         let mut proj = parse(proj_string)?;
-        // proj4rs uses a sphere of the semi-major axis for these, but PROJ does not
+        // proj4rs uses a sphere of the semi-major axis for these, but PROJ does not.
+        // The workarounds discard the datum shift, if any, because of +nadgrids=@null.
         let workaround = match proj.projname() {
             // PROJ older than 9.8 used the same sphere, and a file does not say which
             // version made it
             "eqc" => Some(format!(
-                "If the file was made with PROJ older than 9.8 (e.g. by GDAL), use --src-crs \"{} +R={} +nadgrids=@null\". Otherwise, reproject it to another CRS first, e.g. with `gdal raster reproject -d EPSG:3857` (requires PROJ 9.8 or later)",
+                "If the datum is equivalent to WGS 84 and the file was made with PROJ older than 9.8 (e.g. by GDAL), use --src-crs \"{} +R={} +nadgrids=@null\". Otherwise, reproject it to another CRS first, e.g. with `gdal raster reproject -d EPSG:3857` (with PROJ 9.8 or later, or with an older one if the file was made with it)",
                 proj_string.trim_end_matches(" +type=crs"),
                 proj.ellipse_parameters().0,
             )),
